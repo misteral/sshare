@@ -51,14 +51,15 @@ fn add_secret_with(cwd: &Path, cfg: &Path, name: &str, value: &[u8], extra: &[&s
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(value).unwrap();
+    // A command can fail before reading stdin (e.g. a non-recipient updating an existing
+    // secret); do not turn that into a broken-pipe panic in the test helper.
+    let _ = child.stdin.take().unwrap().write_all(value);
     child.wait_with_output().unwrap()
 }
 
-/// Encrypts `plaintext` to `pubkey` as a bare age blob with **no** sshare vault header — what
-/// every secret written before 0.7 looks like, and what a blob from any other age tool looks
-/// like. Test-only: outside this fixture, `age` is confined to `src/crypto.rs`.
-fn legacy_blob(plaintext: &[u8], pubkey: &str) -> Vec<u8> {
+/// Encrypts `plaintext` to `pubkey` as a bare age blob with **no** sshare header. Test-only:
+/// outside this fixture, `age` is confined to `src/crypto.rs`.
+fn age_blob(plaintext: &[u8], pubkey: &str) -> Vec<u8> {
     let recipient: age::ssh::Recipient = pubkey.parse().unwrap();
     let encryptor =
         age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
@@ -68,6 +69,11 @@ fn legacy_blob(plaintext: &[u8], pubkey: &str) -> Vec<u8> {
     writer.write_all(plaintext).unwrap();
     writer.finish().unwrap();
     out
+}
+
+/// A pre-0.7 secret: bare age output with no vault header.
+fn legacy_blob(plaintext: &[u8], pubkey: &str) -> Vec<u8> {
+    age_blob(plaintext, pubkey)
 }
 
 /// A throwaway vault initialized and signed by "alice" (the maintainer).
@@ -110,6 +116,36 @@ impl Fixture {
             key,
         }
     }
+
+    /// Adds a member, signed by alice (the maintainer), and returns their private-key path.
+    fn add_member(&self, name: &str, pubkey: &str, private: &str) -> PathBuf {
+        let pubp = self.root.join(format!("{name}.pub"));
+        let key = self.root.join(format!("{name}.key"));
+        std::fs::write(&pubp, pubkey).unwrap();
+        std::fs::write(&key, private).unwrap();
+        run_ok(
+            &self.root,
+            &self.cfg,
+            &[
+                "member",
+                "add",
+                name,
+                "--key",
+                pubp.to_str().unwrap(),
+                "--identity",
+                self.key.to_str().unwrap(),
+            ],
+        );
+        key
+    }
+}
+
+/// Runs `get` with an explicit identity and returns the captured output.
+fn get_secret(cwd: &Path, cfg: &Path, name: &str, key: &Path) -> Output {
+    sshare(cwd, cfg)
+        .args(["get", name, "--identity", key.to_str().unwrap()])
+        .output()
+        .unwrap()
 }
 
 #[test]
@@ -262,7 +298,7 @@ fn description_set_keep_and_clear_semantics() {
 
     // Re-storing the value WITHOUT --description keeps the existing note.
     assert!(
-        add_secret_with(&f.root, &f.cfg, "svc", b"v2", &[])
+        add_secret_with(&f.root, &f.cfg, "svc", b"v2", &["--identity", alice])
             .status
             .success()
     );
@@ -273,9 +309,15 @@ fn description_set_keep_and_clear_semantics() {
 
     // An empty --description clears it, leaving the secret itself in place.
     assert!(
-        add_secret_with(&f.root, &f.cfg, "svc", b"v3", &["--description", ""])
-            .status
-            .success()
+        add_secret_with(
+            &f.root,
+            &f.cfg,
+            "svc",
+            b"v3",
+            &["--description", "", "--identity", alice]
+        )
+        .status
+        .success()
     );
     let cleared = list(&f);
     assert!(
@@ -825,6 +867,555 @@ fn member_sign_wont_hijack_an_already_signed_vault_on_a_fresh_machine() {
     assert!(
         out.status.success(),
         "the real maintainer could not sign: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn per_secret_recipients_are_enforced_cryptographically() {
+    let f = Fixture::setup();
+    let alice = f.key.clone();
+    let mallory = f.add_member("mallory", MALLORY_PUB, MALLORY_KEY);
+
+    assert!(
+        add_secret_with(&f.root, &f.cfg, "alice-only", b"a", &["--to", "alice"])
+            .status
+            .success()
+    );
+    assert!(
+        add_secret_with(&f.root, &f.cfg, "mallory-only", b"m", &["--to", "mallory"])
+            .status
+            .success()
+    );
+    assert!(
+        add_secret_with(&f.root, &f.cfg, "both", b"b", &["--to", "alice,mallory"])
+            .status
+            .success()
+    );
+    assert!(
+        add_secret(&f.root, &f.cfg, "everyone", b"e")
+            .status
+            .success()
+    );
+
+    // Only the named recipient can decrypt.
+    let out = get_secret(&f.root, &f.cfg, "alice-only", &alice);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"a");
+    assert!(
+        !get_secret(&f.root, &f.cfg, "alice-only", &mallory)
+            .status
+            .success()
+    );
+
+    let out = get_secret(&f.root, &f.cfg, "mallory-only", &mallory);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"m");
+    assert!(
+        !get_secret(&f.root, &f.cfg, "mallory-only", &alice)
+            .status
+            .success()
+    );
+
+    // Several explicit recipients, and the default (all members).
+    assert_eq!(get_secret(&f.root, &f.cfg, "both", &alice).stdout, b"b");
+    assert_eq!(get_secret(&f.root, &f.cfg, "both", &mallory).stdout, b"b");
+    assert_eq!(get_secret(&f.root, &f.cfg, "everyone", &alice).stdout, b"e");
+    assert_eq!(
+        get_secret(&f.root, &f.cfg, "everyone", &mallory).stdout,
+        b"e"
+    );
+}
+
+#[test]
+fn updating_without_to_preserves_the_recipient_set() {
+    let f = Fixture::setup();
+    let alice = f.key.clone();
+    let mallory = f.add_member("mallory", MALLORY_PUB, MALLORY_KEY);
+    assert!(
+        add_secret_with(&f.root, &f.cfg, "s", b"v1", &["--to", "mallory"])
+            .status
+            .success()
+    );
+
+    // Mallory (a recipient) updates the value without --to: the policy is preserved.
+    let out = add_secret_with(
+        &f.root,
+        &f.cfg,
+        "s",
+        b"v2",
+        &["--identity", mallory.to_str().unwrap()],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(get_secret(&f.root, &f.cfg, "s", &mallory).stdout, b"v2");
+    assert!(!get_secret(&f.root, &f.cfg, "s", &alice).status.success());
+
+    // Alice is not a recipient, so she cannot silently update it. Nothing changes.
+    let out = add_secret_with(
+        &f.root,
+        &f.cfg,
+        "s",
+        b"v3",
+        &["--identity", alice.to_str().unwrap()],
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("recipient"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(get_secret(&f.root, &f.cfg, "s", &mallory).stdout, b"v2");
+
+    // An explicit --to re-scopes without needing to decrypt the old value.
+    assert!(
+        add_secret_with(&f.root, &f.cfg, "s", b"v4", &["--to", "alice"])
+            .status
+            .success()
+    );
+    assert_eq!(get_secret(&f.root, &f.cfg, "s", &alice).stdout, b"v4");
+    assert!(!get_secret(&f.root, &f.cfg, "s", &mallory).status.success());
+}
+
+#[test]
+fn grant_and_revoke_manage_an_explicit_recipient_list() {
+    let f = Fixture::setup();
+    let alice = f.key.clone();
+    let mallory = f.add_member("mallory", MALLORY_PUB, MALLORY_KEY);
+    let aid = alice.to_str().unwrap();
+    let mid = mallory.to_str().unwrap();
+
+    assert!(
+        add_secret_with(&f.root, &f.cfg, "s", b"v", &["--to", "alice"])
+            .status
+            .success()
+    );
+    assert!(!get_secret(&f.root, &f.cfg, "s", &mallory).status.success());
+
+    run_ok(
+        &f.root,
+        &f.cfg,
+        &["grant", "s", "--to", "mallory", "--identity", aid],
+    );
+    assert_eq!(get_secret(&f.root, &f.cfg, "s", &mallory).stdout, b"v");
+    assert_eq!(get_secret(&f.root, &f.cfg, "s", &alice).stdout, b"v");
+
+    // Mallory may revoke herself; the value is untouched.
+    run_ok(
+        &f.root,
+        &f.cfg,
+        &["revoke", "s", "--from", "mallory", "--identity", mid],
+    );
+    assert!(!get_secret(&f.root, &f.cfg, "s", &mallory).status.success());
+    assert_eq!(get_secret(&f.root, &f.cfg, "s", &alice).stdout, b"v");
+
+    // Grant on an all-members secret is refused: everyone already has access.
+    assert!(add_secret(&f.root, &f.cfg, "all", b"x").status.success());
+    let out = sshare(&f.root, &f.cfg)
+        .args(["grant", "all", "--to", "alice", "--identity", aid])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("all members"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Revoking from an all-members secret turns it into an explicit list.
+    run_ok(
+        &f.root,
+        &f.cfg,
+        &["revoke", "all", "--from", "mallory", "--identity", aid],
+    );
+    assert!(
+        !get_secret(&f.root, &f.cfg, "all", &mallory)
+            .status
+            .success()
+    );
+    assert_eq!(get_secret(&f.root, &f.cfg, "all", &alice).stdout, b"x");
+    let listed = run_ok(&f.root, &f.cfg, &["ls", "--recipients", "--identity", aid]);
+    assert!(listed.contains("access: alice"), "ls: {listed}");
+    assert!(!listed.contains("all members"), "ls: {listed}");
+}
+
+#[test]
+fn rekey_tracks_all_members_but_not_explicit_lists() {
+    let f = Fixture::setup();
+    let alice = f.key.clone();
+    let aid = alice.to_str().unwrap();
+
+    // Alice-only vault: one all-members secret and one restricted to Alice.
+    assert!(add_secret(&f.root, &f.cfg, "public", b"p").status.success());
+    assert!(
+        add_secret_with(&f.root, &f.cfg, "private", b"s", &["--to", "alice"])
+            .status
+            .success()
+    );
+
+    // Onboard Mallory and rekey: "public" follows the member set, "private" does not.
+    let mallory = f.add_member("mallory", MALLORY_PUB, MALLORY_KEY);
+    run_ok(&f.root, &f.cfg, &["rekey", "--identity", aid]);
+    assert_eq!(get_secret(&f.root, &f.cfg, "public", &mallory).stdout, b"p");
+    assert!(
+        !get_secret(&f.root, &f.cfg, "private", &mallory)
+            .status
+            .success()
+    );
+    assert_eq!(get_secret(&f.root, &f.cfg, "private", &alice).stdout, b"s");
+
+    // An explicit list that names Mallory is pruned when she is removed.
+    assert!(
+        add_secret_with(&f.root, &f.cfg, "team", b"t", &["--to", "alice,mallory"])
+            .status
+            .success()
+    );
+    run_ok(
+        &f.root,
+        &f.cfg,
+        &["member", "rm", "mallory", "--identity", aid],
+    );
+    let out = sshare(&f.root, &f.cfg)
+        .args(["rekey", "--identity", aid])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no longer shared"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !get_secret(&f.root, &f.cfg, "public", &mallory)
+            .status
+            .success()
+    );
+    assert!(
+        !get_secret(&f.root, &f.cfg, "team", &mallory)
+            .status
+            .success()
+    );
+    assert_eq!(get_secret(&f.root, &f.cfg, "team", &alice).stdout, b"t");
+}
+
+#[test]
+fn rekey_refuses_to_leave_a_secret_with_no_recipients() {
+    let f = Fixture::setup();
+    let alice = f.key.to_str().unwrap();
+
+    // A blob whose policy names nobody in the vault (e.g. a member list change, or a
+    // crafted blob). Alice can still decrypt it, so rekey must refuse before writing.
+    let vault_id = std::fs::read_to_string(f.root.join(".sshare/id"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let payload = format!("sshare/2\n{vault_id}\nto 1\nghost\norphan-value");
+    std::fs::write(
+        f.root.join("secrets/orphan.age"),
+        age_blob(payload.as_bytes(), ALICE_PUB),
+    )
+    .unwrap();
+
+    let out = sshare(&f.root, &f.cfg)
+        .args(["rekey", "--identity", alice])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no recipients") && stderr.contains("orphan"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("Nothing was re-encrypted"),
+        "stderr: {stderr}"
+    );
+
+    // Removing it lets rekey proceed.
+    run_ok(&f.root, &f.cfg, &["rm", "orphan"]);
+    run_ok(&f.root, &f.cfg, &["rekey", "--identity", alice]);
+}
+
+#[test]
+fn v1_blobs_read_and_upgrade_to_all_members() {
+    let f = Fixture::setup();
+    let alice = f.key.clone();
+    let mallory = f.add_member("mallory", MALLORY_PUB, MALLORY_KEY);
+
+    // A 0.7 blob: vault-bound, no recipient policy.
+    let vault_id = std::fs::read_to_string(f.root.join(".sshare/id"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let payload = format!("sshare/1\n{vault_id}\nlegacy-value");
+    std::fs::write(
+        f.root.join("secrets/old.age"),
+        age_blob(payload.as_bytes(), ALICE_PUB),
+    )
+    .unwrap();
+
+    let out = get_secret(&f.root, &f.cfg, "old", &alice);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"legacy-value");
+
+    // A plain rekey treats v1 as "all members" and upgrades it to v2 — no --migrate-legacy.
+    run_ok(
+        &f.root,
+        &f.cfg,
+        &["rekey", "--identity", alice.to_str().unwrap()],
+    );
+    assert_eq!(
+        get_secret(&f.root, &f.cfg, "old", &mallory).stdout,
+        b"legacy-value"
+    );
+    let listed = run_ok(
+        &f.root,
+        &f.cfg,
+        &["ls", "--recipients", "--identity", alice.to_str().unwrap()],
+    );
+    assert!(listed.contains("access: all members"), "ls: {listed}");
+}
+
+#[test]
+fn descriptions_follow_per_secret_access() {
+    let f = Fixture::setup();
+    let alice = f.key.clone();
+    let mallory = f.add_member("mallory", MALLORY_PUB, MALLORY_KEY);
+    let aid = alice.to_str().unwrap();
+    let mid = mallory.to_str().unwrap();
+
+    assert!(
+        add_secret_with(
+            &f.root,
+            &f.cfg,
+            "s",
+            b"v",
+            &["--to", "alice", "--description", "note"]
+        )
+        .status
+        .success()
+    );
+    let out = sshare(&f.root, &f.cfg)
+        .args(["ls", "--descriptions", "--identity", mid])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("note"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot decrypt the description"));
+
+    // Grant re-encrypts the description with the secret.
+    run_ok(
+        &f.root,
+        &f.cfg,
+        &["grant", "s", "--to", "mallory", "--identity", aid],
+    );
+    let out = sshare(&f.root, &f.cfg)
+        .args(["ls", "--descriptions", "--identity", mid])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("note"),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // Revoke takes the note away too.
+    run_ok(
+        &f.root,
+        &f.cfg,
+        &["revoke", "s", "--from", "mallory", "--identity", aid],
+    );
+    let out = sshare(&f.root, &f.cfg)
+        .args(["ls", "--descriptions", "--identity", mid])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("note"));
+
+    // Re-scoping on update moves the existing description without --description.
+    assert!(
+        add_secret_with(
+            &f.root,
+            &f.cfg,
+            "s",
+            b"v2",
+            &["--to", "mallory", "--identity", aid]
+        )
+        .status
+        .success()
+    );
+    let out = sshare(&f.root, &f.cfg)
+        .args(["ls", "--descriptions", "--identity", mid])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("note"),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(get_secret(&f.root, &f.cfg, "s", &mallory).stdout, b"v2");
+    assert!(!get_secret(&f.root, &f.cfg, "s", &alice).status.success());
+}
+
+#[test]
+fn add_refuses_to_reencrypt_an_unbound_description() {
+    let f = Fixture::setup();
+    let alice = f.key.to_str().unwrap();
+    assert!(
+        add_secret_with(&f.root, &f.cfg, "s", b"v", &["--description", "note"])
+            .status
+            .success()
+    );
+    // A pre-0.7 description: bare age output with no vault header.
+    std::fs::write(
+        f.root.join(".sshare/descriptions/s.age"),
+        legacy_blob(b"old note", ALICE_PUB),
+    )
+    .unwrap();
+
+    let out = add_secret_with(
+        &f.root,
+        &f.cfg,
+        "s",
+        b"v2",
+        &["--to", "alice", "--identity", alice],
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no vault binding"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The check happens before any write: the value was not replaced.
+    assert_eq!(get_secret(&f.root, &f.cfg, "s", &f.key).stdout, b"v");
+}
+
+#[test]
+fn grant_refuses_an_unbound_secret() {
+    let f = Fixture::setup();
+    std::fs::write(
+        f.root.join("secrets/old.age"),
+        legacy_blob(b"old-value", ALICE_PUB),
+    )
+    .unwrap();
+
+    let out = sshare(&f.root, &f.cfg)
+        .args([
+            "grant",
+            "old",
+            "--to",
+            "alice",
+            "--identity",
+            f.key.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no vault binding"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn add_to_unknown_member_fails_without_writing() {
+    let f = Fixture::setup();
+    let out = add_secret_with(&f.root, &f.cfg, "s", b"x", &["--to", "ghost"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no such member"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!f.root.join("secrets/s.age").exists());
+    assert!(run_ok(&f.root, &f.cfg, &["ls"]).contains("no secrets yet"));
+
+    // The same validation applies to grant/revoke.
+    assert!(
+        add_secret_with(&f.root, &f.cfg, "s", b"x", &["--to", "alice"])
+            .status
+            .success()
+    );
+    let out = sshare(&f.root, &f.cfg)
+        .args([
+            "grant",
+            "s",
+            "--to",
+            "ghost",
+            "--identity",
+            f.key.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no such member"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn ls_recipients_shows_policies_and_degrades() {
+    let f = Fixture::setup();
+    let alice = f.key.clone();
+    let mallory = f.add_member("mallory", MALLORY_PUB, MALLORY_KEY);
+
+    assert!(
+        add_secret(&f.root, &f.cfg, "everyone", b"e")
+            .status
+            .success()
+    );
+    assert!(
+        add_secret_with(&f.root, &f.cfg, "restricted", b"r", &["--to", "alice"])
+            .status
+            .success()
+    );
+
+    let listed = run_ok(
+        &f.root,
+        &f.cfg,
+        &["ls", "--recipients", "--identity", alice.to_str().unwrap()],
+    );
+    assert!(
+        listed.contains("everyone") && listed.contains("access: all members"),
+        "ls: {listed}"
+    );
+    assert!(
+        listed.contains("restricted") && listed.contains("access: alice"),
+        "ls: {listed}"
+    );
+
+    // One undecryptable blob must not abort the listing.
+    let out = sshare(&f.root, &f.cfg)
+        .args([
+            "ls",
+            "--recipients",
+            "--identity",
+            mallory.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("restricted"),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot decrypt 'restricted'"),
+        "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 }

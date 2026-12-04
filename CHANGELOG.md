@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Per-secret recipients.** `sshare add <name> --to <members>` stores a secret for a subset
+  of the vault (omitting `--to` still means all members); `sshare grant <name> --to <members>`
+  and `sshare revoke <name> --from <members>` change one secret's recipients without changing
+  its value; `sshare ls --recipients` shows each secret's list. A secret can be shared with
+  one person or several.
+- The recipient policy is written **inside the ciphertext** (`sshare/2\n<vault-id>\nall\n…` or
+  `…\nto <n>\n<name>…\n…`), next to the vault id, so a repo committer cannot widen it. Names
+  resolve against the signed member set: `grant`/`revoke`/`add --to` reject unknown members,
+  and `rekey` drops names that are no longer members (warning) and aborts if a list would be
+  left empty.
+- See [docs/design-docs/per-secret-recipients.md](docs/design-docs/per-secret-recipients.md).
+
+### Changed
+
+- **Upgrade all clients together.** New blobs carry the v2 header, and a pre-0.8 `sshare get`
+  would print the header and policy along with the value. Reading 0.7 (`sshare/1`) and pre-0.7
+  (unbound) blobs keeps working; `rekey` upgrades them to v2.
+- `rekey` now re-encrypts each secret to **its own** policy: `all` follows the current member
+  set, while explicit lists do not. Its output no longer claims a single member count.
+- Updating an existing secret **without** `--to` preserves its recipient list, so it needs
+  your SSH key (to read the policy). Pass `--to` to set recipients explicitly without reading
+  the old value — this also lets a non-recipient replace a secret.
+- Descriptions follow their secret's recipients on `add` / `grant` / `revoke` / `rekey`.
+
+### Security
+
+- `grant`/`revoke` (and `add` when it must re-encrypt an existing description) refuse a
+  pre-0.7 unbound blob instead of binding it; `rekey --migrate-legacy` remains the only path
+  after the operator reviews the names.
+
 ## [0.7.0] - 2026-09-02
 
 ### Security

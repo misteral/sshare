@@ -102,3 +102,11 @@ The same review fixed a second gap in the signed-members flow (re-signing withou
 verifying first); see the 2026-08-29 amendment in
 [signed-members-list.md](signed-members-list.md). Together: membership can only be changed
 from a verified signed set, and `rekey` only ever re-encrypts this vault's own secrets.
+
+## 0.8 amendment: `sshare/2` adds the recipient policy
+
+The header grew a policy section — `sshare/2\n<vault-id>\nall\n` or
+`…\nto <n>\n<name>…\n` — so a secret's recipient set survives `rekey` without a writable
+sidecar. The binding check is unchanged and applies before the policy is parsed. `sshare/1`
+blobs remain bound with no policy and are treated as `all`. See
+[per-secret-recipients.md](per-secret-recipients.md).

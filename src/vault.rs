@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::crypto;
+use crate::crypto::{self, AccessPolicy};
 
 const VAULT_DIR: &str = ".sshare";
 const MEMBERS_DIR: &str = "members";
@@ -49,6 +49,40 @@ pub(crate) struct Member {
     pub(crate) name: String,
     /// The member's SSH public key line.
     pub(crate) pubkey: String,
+}
+
+/// A recipient policy resolved against the current signed member set.
+///
+/// `recipients` holds `age` types, so this type lives here (like [`Vault::recipients`])
+/// and `main.rs` only passes it through; the policy and names are plain data.
+pub(crate) struct ResolvedPolicy {
+    /// Canonical policy to write into the ciphertext: `AllMembers`, or the names that
+    /// still resolve (sorted).
+    pub(crate) policy: AccessPolicy,
+    /// Resolved member names, sorted — for output and messages.
+    pub(crate) names: Vec<String>,
+    /// Names in an explicit policy that are not (or no longer) members. Empty for
+    /// `AllMembers`.
+    pub(crate) missing: Vec<String>,
+    recipients: Vec<age::ssh::Recipient>,
+}
+
+impl ResolvedPolicy {
+    /// The age recipients corresponding to the resolved names.
+    pub(crate) fn recipients(&self) -> &[age::ssh::Recipient] {
+        &self.recipients
+    }
+}
+
+impl std::fmt::Debug for ResolvedPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedPolicy")
+            .field("policy", &self.policy)
+            .field("names", &self.names)
+            .field("missing", &self.missing)
+            .field("recipient_count", &self.recipients.len())
+            .finish()
+    }
 }
 
 /// A secret vault rooted at a directory that contains a `.sshare/` folder.
@@ -198,19 +232,89 @@ impl Vault {
         Ok(members)
     }
 
-    /// Parses every member's public key into an age recipient.
+    /// Resolves the whole member set as an `AllMembers` policy.
     ///
     /// # Errors
     ///
     /// Returns an error if any stored public key cannot be parsed.
-    pub(crate) fn recipients(&self) -> Result<Vec<age::ssh::Recipient>> {
-        self.members()?
-            .iter()
-            .map(|m| {
-                crypto::parse_recipient(&m.pubkey)
-                    .with_context(|| format!("member '{}' has an invalid public key", m.name))
-            })
-            .collect()
+    pub(crate) fn all_recipients(&self) -> Result<ResolvedPolicy> {
+        self.resolve_policy(&AccessPolicy::AllMembers)
+    }
+
+    /// Resolves a caller-supplied explicit recipient list (e.g. `add --to`).
+    ///
+    /// Unknown and malformed names are an **error**: an explicit list must not silently
+    /// drop a typo, or a secret could end up shared with fewer people than intended.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a name is malformed, is not a current member, or any selected
+    /// member's public key cannot be parsed.
+    pub(crate) fn policy_for_names(&self, names: &[String]) -> Result<ResolvedPolicy> {
+        for name in names {
+            validate_component(name).with_context(|| format!("invalid member name '{name}'"))?;
+        }
+        let resolved = self.resolve_policy(&AccessPolicy::Members(names.to_vec()))?;
+        if !resolved.missing.is_empty() {
+            let known = self
+                .members()?
+                .into_iter()
+                .map(|m| m.name)
+                .collect::<Vec<_>>();
+            bail!(
+                "no such member(s): {} (known: {})",
+                resolved.missing.join(", "),
+                known.join(", ")
+            );
+        }
+        if resolved.names.is_empty() {
+            bail!("no recipients selected — pass at least one member");
+        }
+        Ok(resolved)
+    }
+
+    /// Resolves a stored policy against the current member set. Names that are no longer
+    /// members are reported in [`ResolvedPolicy::missing`] and dropped, so `rekey` can
+    /// prune them with a warning instead of failing (an empty result is the caller's
+    /// problem to refuse).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the members directory cannot be read or a selected member's
+    /// public key cannot be parsed.
+    pub(crate) fn resolve_policy(&self, policy: &AccessPolicy) -> Result<ResolvedPolicy> {
+        let members = self.members()?;
+        match policy {
+            AccessPolicy::AllMembers => Ok(ResolvedPolicy {
+                policy: AccessPolicy::AllMembers,
+                names: members.iter().map(|m| m.name.clone()).collect(),
+                missing: Vec::new(),
+                recipients: members.iter().map(recipient_of).collect::<Result<_>>()?,
+            }),
+            AccessPolicy::Members(wanted) => {
+                let mut names = Vec::new();
+                let mut recipients = Vec::new();
+                for member in &members {
+                    if wanted.iter().any(|name| name == &member.name) {
+                        names.push(member.name.clone());
+                        recipients.push(recipient_of(member)?);
+                    }
+                }
+                let mut missing = wanted
+                    .iter()
+                    .filter(|name| !members.iter().any(|m| &m.name == *name))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                missing.sort();
+                missing.dedup();
+                Ok(ResolvedPolicy {
+                    policy: AccessPolicy::Members(names.clone()),
+                    names,
+                    missing,
+                    recipients,
+                })
+            }
+        }
     }
 
     /// Registers a member from an SSH public key line.
@@ -562,6 +666,12 @@ fn collect_secrets(base: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()>
     Ok(())
 }
 
+/// Parses one member's public key into an age recipient.
+fn recipient_of(member: &Member) -> Result<age::ssh::Recipient> {
+    crypto::parse_recipient(&member.pubkey)
+        .with_context(|| format!("member '{}' has an invalid public key", member.name))
+}
+
 /// Validates a single path component (a member name or one secret segment).
 fn validate_component(component: &str) -> Result<()> {
     if component.is_empty() || component == "." || component == ".." {
@@ -593,6 +703,7 @@ fn validate_name(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{Vault, validate_name};
+    use crate::crypto::AccessPolicy;
     use crate::test_keys;
 
     #[test]
@@ -759,7 +870,7 @@ mod tests {
 
         // Nor are blobs behind the symlink ever treated as this vault's secrets.
         std::fs::write(outside.join("foreign.age"), b"x").unwrap();
-        assert!(vault.secret_names().unwrap().is_empty());
+        assert_eq!(vault.secret_names().unwrap(), Vec::<String>::new());
     }
 
     #[cfg(unix)]
@@ -857,5 +968,84 @@ mod tests {
         // wedge enumeration.
         std::fs::write(dir.path().join("secrets/bad name.age"), b"y").unwrap();
         assert_eq!(vault.secret_names().unwrap(), vec!["ok".to_owned()]);
+    }
+
+    #[test]
+    fn policy_for_names_resolves_and_canonicalizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::init(dir.path()).unwrap();
+        vault.add_member("alice", test_keys::ALICE_PUB).unwrap();
+        vault.add_member("mallory", test_keys::MALLORY_PUB).unwrap();
+
+        let resolved = vault
+            .policy_for_names(&[
+                "mallory".to_owned(),
+                "alice".to_owned(),
+                "mallory".to_owned(),
+            ])
+            .unwrap();
+        assert_eq!(
+            resolved.policy,
+            AccessPolicy::Members(vec!["alice".to_owned(), "mallory".to_owned()])
+        );
+        assert_eq!(
+            resolved.names,
+            vec!["alice".to_owned(), "mallory".to_owned()]
+        );
+        assert_eq!(resolved.missing, Vec::<String>::new());
+        assert_eq!(resolved.recipients().len(), 2);
+    }
+
+    #[test]
+    fn policy_for_names_rejects_unknown_and_malformed_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::init(dir.path()).unwrap();
+        vault.add_member("alice", test_keys::ALICE_PUB).unwrap();
+
+        let msg = vault
+            .policy_for_names(&["ghost".to_owned()])
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("no such member"), "got: {msg}");
+        assert!(vault.policy_for_names(&["bad name".to_owned()]).is_err());
+        assert!(vault.policy_for_names(&[]).is_err());
+    }
+
+    #[test]
+    fn resolve_policy_drops_removed_members_and_reports_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::init(dir.path()).unwrap();
+        vault.add_member("alice", test_keys::ALICE_PUB).unwrap();
+
+        let resolved = vault
+            .resolve_policy(&AccessPolicy::Members(vec![
+                "alice".to_owned(),
+                "mallory".to_owned(),
+            ]))
+            .unwrap();
+        assert_eq!(
+            resolved.policy,
+            AccessPolicy::Members(vec!["alice".to_owned()])
+        );
+        assert_eq!(resolved.names, vec!["alice".to_owned()]);
+        assert_eq!(resolved.missing, vec!["mallory".to_owned()]);
+        assert_eq!(resolved.recipients().len(), 1);
+    }
+
+    #[test]
+    fn all_recipients_includes_every_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::init(dir.path()).unwrap();
+        vault.add_member("alice", test_keys::ALICE_PUB).unwrap();
+        vault.add_member("mallory", test_keys::MALLORY_PUB).unwrap();
+
+        let resolved = vault.all_recipients().unwrap();
+        assert_eq!(resolved.policy, AccessPolicy::AllMembers);
+        assert_eq!(
+            resolved.names,
+            vec!["alice".to_owned(), "mallory".to_owned()]
+        );
+        assert_eq!(resolved.missing, Vec::<String>::new());
+        assert_eq!(resolved.recipients().len(), 2);
     }
 }
