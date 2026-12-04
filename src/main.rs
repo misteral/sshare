@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 
-use crate::crypto::AccessPolicy;
+use crate::crypto::{AccessPolicy, Slot};
 use crate::registry::Registry;
 use crate::trust::TrustStore;
 use crate::vault::{Member, ResolvedPolicy, Vault};
@@ -754,13 +754,18 @@ fn resolve_add_policy(
     }
     let identity =
         identity.context("internal error: identity required to read the access policy")?;
-    let old =
-        crypto::decrypt(&vault.read_secret(name)?, vault_id, identity).with_context(|| {
-            format!(
-                "cannot read the current access policy for '{name}' — if your key is not a \
+    let old = crypto::decrypt(
+        &vault.read_secret(name)?,
+        vault_id,
+        Slot::Secret(name),
+        identity,
+    )
+    .with_context(|| {
+        format!(
+            "cannot read the current access policy for '{name}' — if your key is not a \
              recipient, pass --to to set the recipients explicitly"
-            )
-        })?;
+        )
+    })?;
     match old.policy.unwrap_or(AccessPolicy::AllMembers) {
         AccessPolicy::AllMembers => Ok((vault.all_recipients()?, false)),
         AccessPolicy::Members(names) => {
@@ -793,7 +798,7 @@ fn prepare_description_reencryption(
     policy_changed: bool,
     vault_id: &str,
     identity: Option<&Path>,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<crypto::Plaintext>> {
     if opts.description.is_some() || !policy_changed {
         return Ok(None);
     }
@@ -802,12 +807,13 @@ fn prepare_description_reencryption(
     };
     let identity =
         identity.context("internal error: identity required to re-encrypt the description")?;
-    let plain = crypto::decrypt(old_description, vault_id, identity).with_context(|| {
-        format!(
-            "cannot re-encrypt the existing description for '{name}' to the new recipients — \
+    let plain = crypto::decrypt(old_description, vault_id, Slot::Description(name), identity)
+        .with_context(|| {
+            format!(
+                "cannot re-encrypt the existing description for '{name}' to the new recipients — \
              pass --description \"\" to clear it or --description <text> to replace it"
-        )
-    })?;
+            )
+        })?;
     if plain.binding == crypto::Binding::Legacy {
         bail!(
             "the description for '{name}' has no vault binding (written before 0.7, or not by \
@@ -816,7 +822,48 @@ fn prepare_description_reencryption(
              --description."
         );
     }
-    Ok(Some(plain.bytes))
+    Ok(Some(plain))
+}
+
+/// The recipients a description may be re-encrypted to: its *own* stored policy (after the
+/// change the caller asked for), never wider than its secret's new recipients.
+///
+/// A description is a separate blob. Deriving its recipients from the secret blob alone would
+/// let a committer who replaces or rolls back the *secret* widen who can read the *note* the
+/// next time a legitimate recipient runs `rekey`/`grant`/`revoke`.
+fn description_policy(
+    vault: &Vault,
+    name: &str,
+    own: &AccessPolicy,
+    secret: &ResolvedPolicy,
+) -> Result<ResolvedPolicy> {
+    let resolved = match (own, &secret.policy) {
+        (AccessPolicy::AllMembers, policy) => vault.resolve_policy(policy)?,
+        (AccessPolicy::Members(names), AccessPolicy::AllMembers) => {
+            vault.resolve_policy(&AccessPolicy::Members(names.clone()))?
+        }
+        (AccessPolicy::Members(names), AccessPolicy::Members(_)) => {
+            let narrowed = names
+                .iter()
+                .filter(|n| secret.names.contains(n))
+                .cloned()
+                .collect();
+            vault.resolve_policy(&AccessPolicy::Members(narrowed))?
+        }
+    };
+    if resolved.names.is_empty() {
+        bail!(
+            "the description for '{name}' would have no recipients — its own recipient list \
+             does not overlap the secret's. Replace it ('sshare add {name} --to <members> \
+             --description <text>') or clear it ('--description \"\"'), then retry."
+        );
+    }
+    Ok(resolved)
+}
+
+/// A description's stored policy; a 0.7/legacy note (no policy) counts as all members.
+fn own_policy(plain: &crypto::Plaintext) -> AccessPolicy {
+    plain.policy.clone().unwrap_or(AccessPolicy::AllMembers)
 }
 
 fn cmd_add(selector: Option<&str>, name: &str, opts: AddOptions<'_>) -> Result<()> {
@@ -848,6 +895,16 @@ fn cmd_add(selector: Option<&str>, name: &str, opts: AddOptions<'_>) -> Result<(
     if resolved.recipients().is_empty() {
         bail!("no members yet — add at least one with 'sshare member add' before storing secrets");
     }
+    if existed && opts.to.is_empty() {
+        // The inherited list comes from the current blob, which anyone with repo write access
+        // could have replaced or rolled back. Say who will get the new value *before* it is
+        // read, so a surprise can be aborted (Ctrl-C) or overridden with --to.
+        eprintln!(
+            "Updating '{name}', keeping its current recipients: {} (pass --to to choose \
+             explicitly)",
+            describe_resolved(&resolved)
+        );
+    }
 
     // If the recipient policy changes, an existing description must move with it — decrypt
     // it *before* writing anything, so a legacy/unreadable note cannot leave a half-updated
@@ -860,6 +917,18 @@ fn cmd_add(selector: Option<&str>, name: &str, opts: AddOptions<'_>) -> Result<(
         &vault_id,
         identity.as_deref(),
     )?;
+    // Where the kept description goes: an explicit --to is the caller's deliberate choice;
+    // an inherited policy may only narrow the note, never widen it.
+    let description_target = match &reencrypted_description {
+        None => None,
+        Some(_) if !opts.to.is_empty() => Some(vault.resolve_policy(&resolved.policy)?),
+        Some(plain) => Some(description_policy(
+            &vault,
+            name,
+            &own_policy(plain),
+            &resolved,
+        )?),
+    };
 
     let plaintext = match (opts.file, opts.value) {
         (Some(path), None) => {
@@ -872,6 +941,7 @@ fn cmd_add(selector: Option<&str>, name: &str, opts: AddOptions<'_>) -> Result<(
     let blob = crypto::encrypt(
         &plaintext,
         &vault_id,
+        Slot::Secret(name),
         &resolved.policy,
         resolved.recipients(),
     )?;
@@ -886,18 +956,22 @@ fn cmd_add(selector: Option<&str>, name: &str, opts: AddOptions<'_>) -> Result<(
             let desc_blob = crypto::encrypt(
                 text.as_bytes(),
                 &vault_id,
+                Slot::Description(name),
                 &resolved.policy,
                 resolved.recipients(),
             )?;
             vault.write_description(name, &desc_blob)?;
         }
         None => {
-            if let Some(description) = &reencrypted_description {
+            if let (Some(description), Some(target)) =
+                (&reencrypted_description, &description_target)
+            {
                 let desc_blob = crypto::encrypt(
-                    description,
+                    &description.bytes,
                     &vault_id,
-                    &resolved.policy,
-                    resolved.recipients(),
+                    Slot::Description(name),
+                    &target.policy,
+                    target.recipients(),
                 )?;
                 vault.write_description(name, &desc_blob)?;
             }
@@ -906,18 +980,25 @@ fn cmd_add(selector: Option<&str>, name: &str, opts: AddOptions<'_>) -> Result<(
 
     let verb = if existed { "update" } else { "add" };
     maybe_autocommit(&vault, &format!("sshare: {verb} secret {name}"));
-    match &resolved.policy {
-        AccessPolicy::AllMembers => println!(
-            "Stored '{name}', encrypted for {} member(s).",
-            resolved.names.len()
-        ),
-        AccessPolicy::Members(_) => println!(
-            "Stored '{name}', encrypted for {} member(s): {}",
-            resolved.names.len(),
-            format_names(&resolved.names)
-        ),
-    }
+    println!(
+        "Stored '{name}', encrypted for {}.",
+        describe_resolved(&resolved)
+    );
     Ok(())
+}
+
+/// "all N member(s): a, b" or "N member(s): a, b" — always naming who can read it.
+fn describe_resolved(resolved: &ResolvedPolicy) -> String {
+    let all = if resolved.policy == AccessPolicy::AllMembers {
+        "all "
+    } else {
+        ""
+    };
+    format!(
+        "{all}{} member(s): {}",
+        resolved.names.len(),
+        format_names(&resolved.names)
+    )
 }
 
 /// Decrypts a secret and its description for an access-management command (`grant` /
@@ -930,8 +1011,13 @@ fn decrypt_for_management(
     vault_id: &str,
     identity: &Path,
 ) -> Result<(crypto::Plaintext, Option<crypto::Plaintext>)> {
-    let secret = crypto::decrypt(&vault.read_secret(name)?, vault_id, identity)
-        .with_context(|| format!("cannot read '{name}' — is your SSH key a recipient?"))?;
+    let secret = crypto::decrypt(
+        &vault.read_secret(name)?,
+        vault_id,
+        Slot::Secret(name),
+        identity,
+    )
+    .with_context(|| format!("cannot read '{name}' — is your SSH key a recipient?"))?;
     if secret.binding == crypto::Binding::Legacy {
         bail!(
             "'{name}' has no vault binding (written before 0.7, or not by sshare).\n\
@@ -941,7 +1027,7 @@ fn decrypt_for_management(
     }
     let description = match vault.read_description(name)? {
         Some(blob) => {
-            let plain = crypto::decrypt(&blob, vault_id, identity)
+            let plain = crypto::decrypt(&blob, vault_id, Slot::Description(name), identity)
                 .with_context(|| format!("cannot read the description for '{name}'"))?;
             if plain.binding == crypto::Binding::Legacy {
                 bail!(
@@ -958,13 +1044,13 @@ fn decrypt_for_management(
     Ok((secret, description))
 }
 
-/// Re-encrypts an existing secret (and its description) to `resolved`, leaving the values
-/// unchanged.
+/// Re-encrypts an existing secret to `resolved` and its description to its own target
+/// policy, leaving the values unchanged.
 fn write_reencrypted(
     vault: &Vault,
     name: &str,
     secret: &crypto::Plaintext,
-    description: Option<&crypto::Plaintext>,
+    description: Option<(&crypto::Plaintext, &ResolvedPolicy)>,
     vault_id: &str,
     resolved: &ResolvedPolicy,
 ) -> Result<()> {
@@ -973,16 +1059,18 @@ fn write_reencrypted(
     let secret_blob = crypto::encrypt(
         &secret.bytes,
         vault_id,
+        Slot::Secret(name),
         &resolved.policy,
         resolved.recipients(),
     )?;
     let description_blob = description
-        .map(|description| {
+        .map(|(description, target)| {
             crypto::encrypt(
                 &description.bytes,
                 vault_id,
-                &resolved.policy,
-                resolved.recipients(),
+                Slot::Description(name),
+                &target.policy,
+                target.recipients(),
             )
         })
         .transpose()?;
@@ -1028,11 +1116,26 @@ fn cmd_grant(
     if resolved.names.is_empty() {
         bail!("'{name}' would have no recipients — nothing was changed");
     }
+    // Apply the same change to the description's *own* list, so a replaced secret blob
+    // cannot widen the note.
+    let description_target = description
+        .as_ref()
+        .map(|plain| {
+            let own = match own_policy(plain) {
+                AccessPolicy::Members(mut names) => {
+                    names.extend(requested.names.iter().cloned());
+                    AccessPolicy::Members(names)
+                }
+                AccessPolicy::AllMembers => AccessPolicy::AllMembers,
+            };
+            description_policy(&vault, name, &own, &resolved)
+        })
+        .transpose()?;
     write_reencrypted(
         &vault,
         name,
         &secret,
-        description.as_ref(),
+        description.as_ref().zip(description_target.as_ref()),
         &vault_id,
         &resolved,
     )?;
@@ -1092,11 +1195,26 @@ fn cmd_revoke(
     if resolved.names.is_empty() {
         bail!("'{name}' would have no recipients — nothing was changed");
     }
+    let description_target = description
+        .as_ref()
+        .map(|plain| {
+            let own = match own_policy(plain) {
+                AccessPolicy::Members(names) => AccessPolicy::Members(
+                    names
+                        .into_iter()
+                        .filter(|member| !requested.names.contains(member))
+                        .collect(),
+                ),
+                AccessPolicy::AllMembers => AccessPolicy::AllMembers,
+            };
+            description_policy(&vault, name, &own, &resolved)
+        })
+        .transpose()?;
     write_reencrypted(
         &vault,
         name,
         &secret,
-        description.as_ref(),
+        description.as_ref().zip(description_target.as_ref()),
         &vault_id,
         &resolved,
     )?;
@@ -1118,9 +1236,12 @@ fn cmd_revoke(
              membership changes."
         );
     }
+    // Rotate with an explicit --to: an update without it inherits the policy from whatever
+    // blob is on disk then, which a committer could have rolled back to the pre-revoke one.
     println!(
         "Anyone who could read it before may already have a copy — rotate the value if it \
-         was sensitive."
+         was sensitive:\n  sshare add {name} --to {}",
+        resolved.names.join(",")
     );
     Ok(())
 }
@@ -1145,7 +1266,12 @@ fn cmd_get(selector: Option<&str>, name: &str, identity: Option<PathBuf>) -> Res
     let identity = resolve_identity(identity)?;
     // A legacy (unbound) blob still reads fine; only a blob bound to *another* vault is
     // refused — see `crypto::decrypt`.
-    let plaintext = crypto::decrypt(&blob, &read_only_vault_id(&vault), &identity)?;
+    let plaintext = crypto::decrypt(
+        &blob,
+        &read_only_vault_id(&vault),
+        Slot::Secret(name),
+        &identity,
+    )?;
     std::io::stdout().write_all(&plaintext.bytes)?;
     Ok(())
 }
@@ -1192,7 +1318,12 @@ fn cmd_ls(
             // Degrade per-secret, like descriptions: one blob we can't decrypt (not a
             // recipient, stale, or bound elsewhere) must not abort the whole listing.
             let identity = id.as_deref().expect("identity resolved");
-            match crypto::decrypt(&vault.read_secret(&name)?, &vault_id, identity) {
+            match crypto::decrypt(
+                &vault.read_secret(&name)?,
+                &vault_id,
+                Slot::Secret(&name),
+                identity,
+            ) {
                 Ok(plaintext) => Some(describe_policy(plaintext.policy.as_ref())),
                 Err(e) => {
                     eprintln!("warning: cannot decrypt '{name}' to show its recipients: {e:#}");
@@ -1210,7 +1341,7 @@ fn cmd_ls(
                         id = Some(resolve_identity(identity.map(Path::to_path_buf))?);
                     }
                     let identity = id.as_deref().expect("identity resolved");
-                    match crypto::decrypt(&blob, &vault_id, identity) {
+                    match crypto::decrypt(&blob, &vault_id, Slot::Description(&name), identity) {
                         Ok(plaintext) => {
                             // Collapse newlines so one secret stays one row.
                             Some(
@@ -1254,7 +1385,9 @@ fn cmd_rm(selector: Option<&str>, name: &str) -> Result<()> {
 struct RekeyItem {
     name: String,
     secret: crypto::Plaintext,
-    description: Option<crypto::Plaintext>,
+    /// The description and the recipients it re-encrypts to (its own policy, narrowed by
+    /// the secret's — see [`description_policy`]).
+    description: Option<(crypto::Plaintext, ResolvedPolicy)>,
     resolved: ResolvedPolicy,
 }
 
@@ -1284,13 +1417,16 @@ fn plan_rekey(
     for name in names {
         // The inner error already says why (not a recipient, bound to another vault, …), so
         // the context only names the secret.
-        let secret = crypto::decrypt(&vault.read_secret(name)?, vault_id, identity)
-            .with_context(|| format!("cannot re-encrypt '{name}'"))?;
+        let secret = crypto::decrypt(
+            &vault.read_secret(name)?,
+            vault_id,
+            Slot::Secret(name),
+            identity,
+        )
+        .with_context(|| format!("cannot re-encrypt '{name}'"))?;
         if secret.binding == crypto::Binding::Legacy {
             legacy.push(name.clone());
         }
-        // The secret's own policy is authoritative for its description too: a description
-        // always follows its secret's recipients.
         let policy = secret.policy.clone().unwrap_or(AccessPolicy::AllMembers);
         let resolved = vault.resolve_policy(&policy)?;
         if resolved.names.is_empty() {
@@ -1298,16 +1434,23 @@ fn plan_rekey(
         } else if !resolved.missing.is_empty() {
             dropped.push((name.clone(), resolved.missing.clone()));
         }
-        // The description rides along with its secret, so a newly added member can read it
-        // and a removed one no longer can.
+        // The description is re-encrypted to its own policy, never wider than its secret's,
+        // so a newly added member can read it and a removed one no longer can — and a
+        // replaced secret blob cannot widen the note.
         let description = match vault.read_description(name)? {
             Some(blob) => {
-                let plain = crypto::decrypt(&blob, vault_id, identity)
+                let plain = crypto::decrypt(&blob, vault_id, Slot::Description(name), identity)
                     .with_context(|| format!("cannot re-encrypt the description for '{name}'"))?;
                 if plain.binding == crypto::Binding::Legacy {
                     legacy.push(format!("{name} (description)"));
                 }
-                Some(plain)
+                if resolved.names.is_empty() {
+                    // The secret itself is refused below; don't mask that with a second error.
+                    None
+                } else {
+                    let target = description_policy(vault, name, &own_policy(&plain), &resolved)?;
+                    Some((plain, target))
+                }
             }
             None => None,
         };
@@ -1388,16 +1531,18 @@ fn cmd_rekey(
         let blob = crypto::encrypt(
             &item.secret.bytes,
             &vault_id,
+            Slot::Secret(&item.name),
             &item.resolved.policy,
             item.resolved.recipients(),
         )?;
         vault.write_secret(&item.name, &blob)?;
-        if let Some(description) = &item.description {
+        if let Some((description, target)) = &item.description {
             let blob = crypto::encrypt(
                 &description.bytes,
                 &vault_id,
-                &item.resolved.policy,
-                item.resolved.recipients(),
+                Slot::Description(&item.name),
+                &target.policy,
+                target.recipients(),
             )?;
             vault.write_description(&item.name, &blob)?;
         }

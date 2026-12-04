@@ -3,14 +3,16 @@
 //! A secret is encrypted to one or more SSH public keys (recipients). Only a holder
 //! of a matching SSH private key (identity) can decrypt it.
 //!
-//! Every payload sshare writes is **bound to its vault and carries its recipient policy**:
-//! the encrypted bytes start with a small header naming the vault id and who the secret is
-//! for (`sshare/2\n<vault-id>\nall\n` or `sshare/2\n<vault-id>\nto <n>\n<name>\n…`). `age`
-//! has no associated data, so both live inside the ciphertext where nobody can forge them
-//! without the plaintext. The binding exists so that a blob copied in from *another* vault
-//! (or any age file encrypted to a member's SSH key) is recognized and refused, rather than
-//! decrypted and re-encrypted to this vault's members by `rekey`. The policy is what makes
-//! per-secret recipient sets survive a `rekey` without trusting a writable sidecar.
+//! Every payload sshare writes is **bound to its vault and slot and carries its recipient
+//! policy**: the encrypted bytes start with a small header naming the vault id, the file it
+//! was written for (`secret:<name>` or `desc:<name>`), and who it is for
+//! (`sshare/2\n<vault-id>\nsecret:db\nall\n` or `…\nto <n>\n<name>\n…`). `age` has no
+//! associated data, so all of it lives inside the ciphertext where nobody can change it
+//! without the plaintext. The vault binding refuses a blob copied in from *another* vault;
+//! the slot binding refuses a blob moved to another name or between a secret and a
+//! description — either would otherwise let a legitimate `rekey` re-encrypt content to a
+//! wider set. The policy is what makes per-secret recipient sets survive a `rekey` without
+//! trusting a writable sidecar.
 //!
 //! Blobs written before 0.7 have no header and decrypt as [`Binding::Legacy`]. Blobs written
 //! by 0.7 have `sshare/1` and no policy; they are treated as [`AccessPolicy::AllMembers`].
@@ -54,8 +56,32 @@ pub(crate) fn sanitize_for_display(s: &str) -> String {
 
 /// Start of a vault-bound payload written by 0.7 (no recipient policy).
 const BOUND_MAGIC_V1: &[u8] = b"sshare/1\n";
-/// Start of a payload with a recipient policy: `sshare/2\n<vault-id>\n<policy>\n<bytes>`.
+/// Start of a payload with a slot and a recipient policy:
+/// `sshare/2\n<vault-id>\n<slot>\n<policy>\n<bytes>`.
 const BOUND_MAGIC_V2: &[u8] = b"sshare/2\n";
+
+/// Which file a blob was written for: a secret or a description, and under which name.
+///
+/// Written into the `sshare/2` header and checked on every decrypt, so a committer cannot
+/// copy or move a blob to another name or kind (e.g. a restricted secret into an all-member
+/// secret's description slot) and have a legitimate `rekey` re-encrypt it to a wider set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Slot<'a> {
+    /// `secrets/<name>.age`.
+    Secret(&'a str),
+    /// `.sshare/descriptions/<name>.age`.
+    Description(&'a str),
+}
+
+impl Slot<'_> {
+    /// The header line naming this slot: `secret:<name>` or `desc:<name>`.
+    fn header_line(self) -> String {
+        match self {
+            Slot::Secret(name) => format!("secret:{name}"),
+            Slot::Description(name) => format!("desc:{name}"),
+        }
+    }
+}
 
 /// The recipients a secret is *for*. This is written inside the ciphertext so `rekey`
 /// cannot be steered by editing a file in the repo.
@@ -97,17 +123,20 @@ impl fmt::Debug for Plaintext {
     }
 }
 
-/// Encrypts `plaintext` for `recipients`, bound to `vault_id` and stamped with `policy`.
+/// Encrypts `plaintext` for `recipients`, bound to `vault_id` and `slot`, and stamped with
+/// `policy`.
 ///
 /// Members in an explicit policy are sorted and de-duplicated so the header is canonical.
 ///
 /// # Errors
 ///
 /// Returns an error if `recipients` is empty, `policy` is an empty or malformed name list,
-/// `vault_id` is not a single printable token, or the age stream cannot be written.
+/// `vault_id` is not a single printable token, the slot name is malformed, or the age stream
+/// cannot be written.
 pub(crate) fn encrypt(
     plaintext: &[u8],
     vault_id: &str,
+    slot: Slot<'_>,
     policy: &AccessPolicy,
     recipients: &[age::ssh::Recipient],
 ) -> Result<Vec<u8>> {
@@ -117,6 +146,12 @@ pub(crate) fn encrypt(
     let mut payload = Vec::with_capacity(BOUND_MAGIC_V2.len() + vault_id.len() + plaintext.len());
     payload.extend_from_slice(BOUND_MAGIC_V2);
     payload.extend_from_slice(vault_id.as_bytes());
+    payload.push(b'\n');
+    let (Slot::Secret(slot_name) | Slot::Description(slot_name)) = slot;
+    if slot_name.is_empty() || !slot_name.bytes().all(|b| b.is_ascii_graphic()) {
+        bail!("cannot encrypt: malformed secret name");
+    }
+    payload.extend_from_slice(slot.header_line().as_bytes());
     payload.push(b'\n');
     match policy {
         AccessPolicy::AllMembers => payload.extend_from_slice(b"all\n"),
@@ -174,11 +209,12 @@ fn encrypt_raw(payload: &[u8], recipients: &[age::ssh::Recipient]) -> Result<Vec
 /// # Errors
 ///
 /// Returns an error if the key cannot be read or parsed, the key type is unsupported,
-/// the blob was not encrypted to this key, it is bound to another vault, or its policy
-/// header is malformed.
+/// the blob was not encrypted to this key, it is bound to another vault, it was written for a
+/// different slot (another name, or a secret vs. a description), or its header is malformed.
 pub(crate) fn decrypt(
     ciphertext: &[u8],
     vault_id: &str,
+    slot: Slot<'_>,
     identity_path: &Path,
 ) -> Result<Plaintext> {
     let payload = decrypt_raw(ciphertext, identity_path)?;
@@ -194,6 +230,8 @@ pub(crate) fn decrypt(
     if let Some(rest) = payload.strip_prefix(BOUND_MAGIC_V2) {
         let (found_id, rest) = split_line(rest)?;
         ensure_this_vault(found_id, vault_id)?;
+        let (found_slot, rest) = split_line(rest)?;
+        ensure_slot(found_slot, slot)?;
         let (policy, bytes) = parse_policy(rest)?;
         return Ok(Plaintext {
             bytes: bytes.to_vec(),
@@ -234,6 +272,25 @@ fn ensure_this_vault(found_id: &[u8], vault_id: &str) -> Result<()> {
          If it was planted, remove it ('sshare rm <name>'); if this vault's id changed \
          legitimately, restore .sshare/id.",
         sanitize_for_display(&String::from_utf8_lossy(head))
+    );
+}
+
+/// Refuses a payload written for another slot: a blob copied or moved to a different name,
+/// or between a secret and a description. Re-encrypting it under its new name would apply
+/// that slot's (possibly wider) recipients to content that was never meant for them.
+fn ensure_slot(found: &[u8], expected: Slot<'_>) -> Result<()> {
+    let expected_line = expected.header_line();
+    if found == expected_line.as_bytes() {
+        return Ok(());
+    }
+    // Attacker-controlled decrypted bytes: cap and escape before printing.
+    let head = &found[..found.len().min(128)];
+    bail!(
+        "this blob was written for '{}', not '{}' — it was moved or copied from another \
+         name.\nIf nobody renamed it on purpose, it may be planted: remove it ('sshare rm \
+         <name>') or restore it from git history.",
+        sanitize_for_display(&String::from_utf8_lossy(head)),
+        sanitize_for_display(&expected_line)
     );
 }
 
@@ -359,12 +416,13 @@ impl age::Callbacks for PassphrasePrompt {
 
 #[cfg(test)]
 mod tests {
-    use super::{AccessPolicy, Binding, decrypt, encrypt, encrypt_raw, parse_recipient};
+    use super::{AccessPolicy, Binding, Slot, decrypt, encrypt, encrypt_raw, parse_recipient};
     use crate::test_keys;
     use std::io::Write;
     use std::path::PathBuf;
 
     const VAULT: &str = "vault-a";
+    const SLOT: Slot<'static> = Slot::Secret("db");
 
     fn write_key(content: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -377,9 +435,16 @@ mod tests {
     #[test]
     fn round_trip_with_matching_key() {
         let recipient = parse_recipient(test_keys::ALICE_PUB).unwrap();
-        let blob = encrypt(b"hunter2", VAULT, &AccessPolicy::AllMembers, &[recipient]).unwrap();
+        let blob = encrypt(
+            b"hunter2",
+            VAULT,
+            SLOT,
+            &AccessPolicy::AllMembers,
+            &[recipient],
+        )
+        .unwrap();
         let (_dir, key) = write_key(test_keys::ALICE_KEY);
-        let out = decrypt(&blob, VAULT, &key).unwrap();
+        let out = decrypt(&blob, VAULT, SLOT, &key).unwrap();
         assert_eq!(out.bytes, b"hunter2");
         assert_eq!(out.binding, Binding::Bound);
         assert_eq!(out.policy, Some(AccessPolicy::AllMembers));
@@ -391,28 +456,29 @@ mod tests {
         let blob = encrypt(
             b"top secret",
             VAULT,
+            SLOT,
             &AccessPolicy::AllMembers,
             &[recipient],
         )
         .unwrap();
         let (_dir, key) = write_key(test_keys::MALLORY_KEY);
-        assert!(decrypt(&blob, VAULT, &key).is_err());
+        assert!(decrypt(&blob, VAULT, SLOT, &key).is_err());
     }
 
     #[test]
     fn each_recipient_can_decrypt() {
         let r1 = parse_recipient(test_keys::ALICE_PUB).unwrap();
         let r2 = parse_recipient(test_keys::MALLORY_PUB).unwrap();
-        let blob = encrypt(b"shared", VAULT, &AccessPolicy::AllMembers, &[r1, r2]).unwrap();
+        let blob = encrypt(b"shared", VAULT, SLOT, &AccessPolicy::AllMembers, &[r1, r2]).unwrap();
         let (_d1, k1) = write_key(test_keys::ALICE_KEY);
         let (_d2, k2) = write_key(test_keys::MALLORY_KEY);
-        assert_eq!(decrypt(&blob, VAULT, &k1).unwrap().bytes, b"shared");
-        assert_eq!(decrypt(&blob, VAULT, &k2).unwrap().bytes, b"shared");
+        assert_eq!(decrypt(&blob, VAULT, SLOT, &k1).unwrap().bytes, b"shared");
+        assert_eq!(decrypt(&blob, VAULT, SLOT, &k2).unwrap().bytes, b"shared");
     }
 
     #[test]
     fn encrypt_requires_recipients() {
-        assert!(encrypt(b"x", VAULT, &AccessPolicy::AllMembers, &[]).is_err());
+        assert!(encrypt(b"x", VAULT, SLOT, &AccessPolicy::AllMembers, &[]).is_err());
     }
 
     #[test]
@@ -423,6 +489,7 @@ mod tests {
                 encrypt(
                     b"x",
                     bad,
+                    SLOT,
                     &AccessPolicy::AllMembers,
                     std::slice::from_ref(&recipient)
                 )
@@ -440,12 +507,15 @@ mod tests {
         let blob = encrypt(
             b"prod password",
             "vault-a",
+            SLOT,
             &AccessPolicy::AllMembers,
             &[recipient],
         )
         .unwrap();
         let (_dir, key) = write_key(test_keys::ALICE_KEY);
-        let msg = decrypt(&blob, "vault-b", &key).unwrap_err().to_string();
+        let msg = decrypt(&blob, "vault-b", SLOT, &key)
+            .unwrap_err()
+            .to_string();
         assert!(msg.contains("different vault"), "got: {msg}");
         assert!(msg.contains("vault-a"), "got: {msg}");
         assert!(!msg.contains("prod password"), "leaked plaintext: {msg}");
@@ -457,7 +527,7 @@ mod tests {
         let recipient = parse_recipient(test_keys::ALICE_PUB).unwrap();
         let blob = encrypt_raw(b"old value", &[recipient]).unwrap();
         let (_dir, key) = write_key(test_keys::ALICE_KEY);
-        let out = decrypt(&blob, VAULT, &key).unwrap();
+        let out = decrypt(&blob, VAULT, SLOT, &key).unwrap();
         assert_eq!(out.bytes, b"old value");
         assert_eq!(out.binding, Binding::Legacy);
         assert_eq!(out.policy, None);
@@ -470,7 +540,7 @@ mod tests {
         let payload = format!("sshare/1\n{VAULT}\nold value");
         let blob = encrypt_raw(payload.as_bytes(), &[recipient]).unwrap();
         let (_dir, key) = write_key(test_keys::ALICE_KEY);
-        let out = decrypt(&blob, VAULT, &key).unwrap();
+        let out = decrypt(&blob, VAULT, SLOT, &key).unwrap();
         assert_eq!(out.bytes, b"old value");
         assert_eq!(out.binding, Binding::Bound);
         assert_eq!(out.policy, None);
@@ -481,9 +551,9 @@ mod tests {
         let recipient = parse_recipient(test_keys::ALICE_PUB).unwrap();
         let policy =
             AccessPolicy::Members(vec!["bob".to_owned(), "alice".to_owned(), "bob".to_owned()]);
-        let blob = encrypt(b"hunter2", VAULT, &policy, &[recipient]).unwrap();
+        let blob = encrypt(b"hunter2", VAULT, SLOT, &policy, &[recipient]).unwrap();
         let (_dir, key) = write_key(test_keys::ALICE_KEY);
-        let out = decrypt(&blob, VAULT, &key).unwrap();
+        let out = decrypt(&blob, VAULT, SLOT, &key).unwrap();
         assert_eq!(out.bytes, b"hunter2");
         assert_eq!(
             out.policy,
@@ -501,6 +571,7 @@ mod tests {
             encrypt(
                 b"x",
                 VAULT,
+                SLOT,
                 &AccessPolicy::Members(Vec::new()),
                 std::slice::from_ref(&recipient)
             )
@@ -513,17 +584,17 @@ mod tests {
         let recipient = parse_recipient(test_keys::ALICE_PUB).unwrap();
         let (_dir, key) = write_key(test_keys::ALICE_KEY);
         let payloads = [
-            format!("sshare/2\n{VAULT}\n"),
-            format!("sshare/2\n{VAULT}\nto\n"),
-            format!("sshare/2\n{VAULT}\nto 0\n"),
-            format!("sshare/2\n{VAULT}\nto 2\nalice\n"), // a name line is missing
-            format!("sshare/2\n{VAULT}\nto x\nalice\n"), // count is not a number
-            format!("sshare/2\n{VAULT}\nto 1\n\nalice"), // empty name
-            format!("sshare/2\n{VAULT}\nbogus\nalice"),
+            format!("sshare/2\n{VAULT}\nsecret:db\n"),
+            format!("sshare/2\n{VAULT}\nsecret:db\nto\n"),
+            format!("sshare/2\n{VAULT}\nsecret:db\nto 0\n"),
+            format!("sshare/2\n{VAULT}\nsecret:db\nto 2\nalice\n"), // a name line is missing
+            format!("sshare/2\n{VAULT}\nsecret:db\nto x\nalice\n"), // count is not a number
+            format!("sshare/2\n{VAULT}\nsecret:db\nto 1\n\nalice"), // empty name
+            format!("sshare/2\n{VAULT}\nsecret:db\nbogus\nalice"),
         ];
         for payload in payloads {
             let blob = encrypt_raw(payload.as_bytes(), std::slice::from_ref(&recipient)).unwrap();
-            let msg = decrypt(&blob, VAULT, &key).unwrap_err().to_string();
+            let msg = decrypt(&blob, VAULT, SLOT, &key).unwrap_err().to_string();
             assert!(msg.contains("malformed"), "payload {payload:?}: {msg}");
         }
     }
@@ -536,11 +607,12 @@ mod tests {
             let blob = encrypt(
                 plaintext,
                 VAULT,
+                SLOT,
                 &AccessPolicy::AllMembers,
                 std::slice::from_ref(&recipient),
             )
             .unwrap();
-            assert_eq!(decrypt(&blob, VAULT, &key).unwrap().bytes, plaintext);
+            assert_eq!(decrypt(&blob, VAULT, SLOT, &key).unwrap().bytes, plaintext);
         }
     }
 
@@ -548,9 +620,9 @@ mod tests {
     fn plaintext_debug_hides_the_bytes() {
         let recipient = parse_recipient(test_keys::ALICE_PUB).unwrap();
         let policy = AccessPolicy::Members(vec!["alice".to_owned()]);
-        let blob = encrypt(b"hunter2", VAULT, &policy, &[recipient]).unwrap();
+        let blob = encrypt(b"hunter2", VAULT, SLOT, &policy, &[recipient]).unwrap();
         let (_dir, key) = write_key(test_keys::ALICE_KEY);
-        let shown = format!("{:?}", decrypt(&blob, VAULT, &key).unwrap());
+        let shown = format!("{:?}", decrypt(&blob, VAULT, SLOT, &key).unwrap());
         assert!(
             !shown.contains("hunter2"),
             "Debug leaked the secret: {shown}"
@@ -570,9 +642,9 @@ mod tests {
     #[test]
     fn legacy_pem_key_gives_actionable_error() {
         let recipient = parse_recipient(test_keys::ALICE_PUB).unwrap();
-        let blob = encrypt(b"x", VAULT, &AccessPolicy::AllMembers, &[recipient]).unwrap();
+        let blob = encrypt(b"x", VAULT, SLOT, &AccessPolicy::AllMembers, &[recipient]).unwrap();
         let (_dir, key) = write_key(test_keys::ECDSA_PEM_KEY);
-        let msg = decrypt(&blob, VAULT, &key).unwrap_err().to_string();
+        let msg = decrypt(&blob, VAULT, SLOT, &key).unwrap_err().to_string();
         assert!(msg.contains("legacy PEM"), "got: {msg}");
         assert!(msg.contains("ssh-keygen -p"), "got: {msg}");
     }
@@ -581,10 +653,55 @@ mod tests {
     fn public_key_path_gives_actionable_error() {
         // Pointing --identity at a `.pub` file is a common mistake; the error should say so.
         let recipient = parse_recipient(test_keys::ALICE_PUB).unwrap();
-        let blob = encrypt(b"x", VAULT, &AccessPolicy::AllMembers, &[recipient]).unwrap();
+        let blob = encrypt(b"x", VAULT, SLOT, &AccessPolicy::AllMembers, &[recipient]).unwrap();
         let (_dir, key) = write_key(test_keys::ALICE_PUB);
-        let msg = decrypt(&blob, VAULT, &key).unwrap_err().to_string();
+        let msg = decrypt(&blob, VAULT, SLOT, &key).unwrap_err().to_string();
         assert!(msg.contains(".pub"), "got: {msg}");
         assert!(msg.contains("private key"), "got: {msg}");
+    }
+    #[test]
+    fn blob_moved_to_another_slot_is_refused() {
+        // A committer copies a restricted secret into another name or into a description
+        // slot; decrypting it there must fail so rekey never re-encrypts it to that slot's
+        // (possibly wider) recipients.
+        let recipient = parse_recipient(test_keys::ALICE_PUB).unwrap();
+        let policy = AccessPolicy::Members(vec!["alice".to_owned()]);
+        let blob = encrypt(
+            b"TOPSECRET",
+            VAULT,
+            Slot::Secret("x"),
+            &policy,
+            &[recipient],
+        )
+        .unwrap();
+        let (_dir, key) = write_key(test_keys::ALICE_KEY);
+        assert!(decrypt(&blob, VAULT, Slot::Secret("x"), &key).is_ok());
+        for wrong in [
+            Slot::Secret("y"),
+            Slot::Description("x"),
+            Slot::Description("y"),
+        ] {
+            let msg = decrypt(&blob, VAULT, wrong, &key).unwrap_err().to_string();
+            assert!(msg.contains("written for 'secret:x'"), "{wrong:?}: {msg}");
+            assert!(!msg.contains("TOPSECRET"), "leaked plaintext: {msg}");
+        }
+    }
+
+    #[test]
+    fn encrypt_rejects_a_malformed_slot_name() {
+        let recipient = parse_recipient(test_keys::ALICE_PUB).unwrap();
+        for bad in ["", "a b", "a\nb"] {
+            assert!(
+                encrypt(
+                    b"x",
+                    VAULT,
+                    Slot::Secret(bad),
+                    &AccessPolicy::AllMembers,
+                    std::slice::from_ref(&recipient)
+                )
+                .is_err(),
+                "accepted {bad:?}"
+            );
+        }
     }
 }

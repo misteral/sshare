@@ -14,8 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `sshare revoke <name> --from <members>` change one secret's recipients without changing
   its value; `sshare ls --recipients` shows each secret's list. A secret can be shared with
   one person or several.
-- The recipient policy is written **inside the ciphertext** (`sshare/2\n<vault-id>\nall\n…` or
-  `…\nto <n>\n<name>…\n…`), next to the vault id, so a repo committer cannot widen it. Names
+- The recipient policy is written **inside the ciphertext** (`sshare/2\n<vault-id>\n<slot>\nall\n…`
+  or `…\nto <n>\n<name>…\n…`), next to the vault id, so a repo committer cannot widen it. Names
   resolve against the signed member set: `grant`/`revoke`/`add --to` reject unknown members,
   and `rekey` drops names that are no longer members (warning) and aborts if a list would be
   left empty.
@@ -35,6 +35,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Every blob names its slot** (`secret:<name>` or `desc:<name>`) inside the ciphertext, and
+  every decrypt checks it. A blob copied or moved to another name, or between a secret and a
+  description, is refused — so a committer can't copy a restricted secret into an
+  all-members secret's description slot and have the next `rekey` re-encrypt it to everyone.
+- **Descriptions never inherit a wider recipient list.** `rekey`/`grant`/`revoke` re-encrypt
+  a description to its own policy (with the requested change), narrowed by its secret's.
+- **Rotate restricted secrets with `--to`.** A committer can still replace or roll back a
+  blob (e.g. restore the pre-`revoke` one), and an update without `--to` inherits the policy
+  on disk. `add` now prints the inherited recipients *before* reading the value, and
+  `revoke` prints the exact `sshare add <name> --to …` command to rotate with.
 - `grant`/`revoke` (and `add` when it must re-encrypt an existing description) refuse a
   pre-0.7 unbound blob instead of binding it; `rekey --migrate-legacy` remains the only path
   after the operator reviews the names.

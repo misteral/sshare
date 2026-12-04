@@ -96,10 +96,12 @@ unregisters and never deletes files.
   (explicit names), the stored policy (on an update without `--to`, which requires
   decrypting the old blob), or **all members** (new secret). Names resolve through
   `vault.policy_for_names` / `resolve_policy` against the signed member set →
-  `crypto::encrypt` writes the policy and the vault id **inside** the payload header
-  (`sshare/2\n<vault-id>\nall\n…` or `…\nto <n>\n<name>…\n…`) → `vault.write_secret`.
-  Descriptions use the same policy; a policy change re-encrypts an existing description
-  (decrypted before any write) so it cannot stay readable by a revoked member.
+  `crypto::encrypt` writes the vault id, the slot (`secret:<name>` / `desc:<name>`) and the
+  policy **inside** the payload header (`sshare/2\n<vault-id>\nsecret:<name>\nall\n…` or
+  `…\nto <n>\n<name>…\n…`) → `vault.write_secret`. Every `crypto::decrypt` names the slot it
+  expects and refuses a blob written for another one. Descriptions are re-encrypted to their
+  own policy narrowed by the secret's (`description_policy` in `main.rs`), decrypted before
+  any write, so a revoked member loses them and a replaced secret blob cannot widen them.
 - **`rm`**: `vault.remove_secret` deletes the `.age` file, then autocommit. No crypto; not
   gated on trust (it removes, doesn't encrypt).
 - **`get`**: `vault.read_secret` → resolve identity (`--identity` or first of

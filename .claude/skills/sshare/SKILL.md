@@ -113,7 +113,10 @@ target a connected vault from anywhere.
 6. **Per-secret access is changed with `grant`/`revoke`, not by editing files or removing a
    vault member.** Do not tell a user to remove someone from the whole vault to restrict one
    secret. `revoke` re-encrypts that secret immediately; it cannot un-read copies already
-   taken — surface the rotation warning.
+   taken — surface the rotation warning. **Rotate a restricted secret with an explicit
+   `--to`** (`revoke` prints the exact command): an update without `--to` keeps whatever
+   recipient list the blob on disk carries, which a repo committer could have rolled back.
+   When `add` prints "keeping its current recipients: …", check that list with the user.
 7. **The member list is signed (tamper-evidence).** Changing membership (`member add`/`rm`)
    first **verifies** the current signed list, then changes and re-signs it, and is only
    allowed for the vault's **maintainer** — pass their key with `--identity`. If it refuses
@@ -244,7 +247,11 @@ with your `~/.ssh/id_ed25519.pub`, then `sshare git pull` — now `sshare get` w
   changes. Per-secret lists live inside the ciphertext, so non-recipients can't read them.
 - **Updating a secret without `--to` preserves its recipient list** and therefore needs your
   SSH key to read the old policy; a non-recipient must pass `--to` (which sets access
-  explicitly and replaces the value).
+  explicitly and replaces the value). The kept list is printed on stderr before the value is
+  read — for restricted secrets prefer an explicit `--to`.
+- **A blob is bound to its name.** `this blob was written for 'secret:x', not 'desc:y'` means
+  a file was copied or moved inside the vault — possibly planted. Show the user; don't
+  "fix" it by re-adding without checking `sshare git log`.
 - **Passphrase-protected keys prompt on the terminal** (`ssh-agent is NOT used` — the key
   file is read directly). In a non-interactive agent shell the prompt will hang. If `get`
   /`rekey` blocks or fails on a passphrase, ask the user to run that one command themselves

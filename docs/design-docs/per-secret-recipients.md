@@ -21,6 +21,7 @@ A blob written by this version uses a v2 payload header:
 ```text
 sshare/2\n
 <vault-id>\n
+secret:<name>\n        (or desc:<name> for a description blob)
 all\n
 <secret bytes>
 ```
@@ -30,6 +31,7 @@ or, for an explicit recipient set (`names` are member names, sorted and de-dupli
 ```text
 sshare/2\n
 <vault-id>\n
+secret:<name>\n
 to <n>\n
 <name 1>\n
 ...
@@ -40,6 +42,11 @@ to <n>\n
 The header is part of the **encrypted plaintext**, exactly like the vault id introduced in
 0.7 (see [vault-bound-ciphertext.md](vault-bound-ciphertext.md)). It is therefore
 authenticated by the ciphertext and cannot be widened by editing a file in the repo.
+
+The **slot line** (`secret:<name>` / `desc:<name>`) was added after review: without it, a
+committer could copy a restricted secret's blob into an all-members secret's description
+slot, and the next legitimate `rekey` would decrypt it and re-encrypt it to everyone. Every
+decrypt now checks the slot it expects, so a moved or copied blob is refused.
 
 The two policies mean:
 
@@ -113,7 +120,17 @@ sshare ls --recipients [--identity <key>]
 ## Security analysis
 
 - **Policy is authenticated by encryption.** Editing `.age` files cannot widen a policy;
-  changing the bytes makes decryption fail.
+  changing the bytes makes decryption fail. Copying or moving a blob to another name or
+  kind fails the slot check.
+- **Descriptions never take a wider list from another blob.** On `rekey`/`grant`/`revoke`
+  (and an inherited-policy `add`), a description is re-encrypted to its *own* stored policy
+  with the requested change applied, intersected with its secret's resolved recipients.
+- **Replacement and rollback are not prevented.** A committer can plant a fresh blob or
+  restore an older one (e.g. from before a `revoke`). The existing value gains them nothing,
+  but `add` without `--to` inherits the on-disk policy, so the *next* value could reach a
+  revoked member. Mitigations: `add` prints the inherited recipients before reading the
+  value; `revoke` prints the explicit `sshare add <name> --to …` to rotate with; the docs say
+  to rotate restricted secrets with `--to`. A signed secrets manifest is the real fix.
 - **A non-member cannot inject themselves.** Even though member public keys are public (so
   anyone can *encrypt* a crafted blob to a member), `rekey`/`grant`/`revoke` resolve policy
   names through the verified member list. A name that is not a signed member is dropped; an

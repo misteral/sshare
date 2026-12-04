@@ -1116,7 +1116,7 @@ fn rekey_refuses_to_leave_a_secret_with_no_recipients() {
         .unwrap()
         .trim()
         .to_owned();
-    let payload = format!("sshare/2\n{vault_id}\nto 1\nghost\norphan-value");
+    let payload = format!("sshare/2\n{vault_id}\nsecret:orphan\nto 1\nghost\norphan-value");
     std::fs::write(
         f.root.join("secrets/orphan.age"),
         age_blob(payload.as_bytes(), ALICE_PUB),
@@ -1431,3 +1431,122 @@ AAAEBVsdeSzRdkkd8fr14IWBArsCgW7t08rPO18bSF+pzFf+zxHqUFE7nQV4hAGBe4RGkx
 ZkdsvpzZhmDViwK/HW+zAAAAE21hbGxvcnlAc3NoYXJlLXRlc3QBAg==
 -----END OPENSSH PRIVATE KEY-----
 ";
+
+#[test]
+fn rekey_refuses_a_restricted_secret_copied_into_a_description_slot() {
+    // Review finding: a committer copies a restricted secret's blob into an all-members
+    // secret's description slot; a legitimate rekey must not re-encrypt it to everyone.
+    let f = Fixture::setup();
+    let alice = f.key.clone();
+    let aid = alice.to_str().unwrap();
+    let mallory = f.add_member("mallory", MALLORY_PUB, MALLORY_KEY);
+    assert!(
+        add_secret_with(&f.root, &f.cfg, "x", b"TOPSECRET", &["--to", "alice"])
+            .status
+            .success()
+    );
+    assert!(
+        add_secret_with(&f.root, &f.cfg, "y", b"pub", &["--description", "note"])
+            .status
+            .success()
+    );
+    std::fs::copy(
+        f.root.join("secrets/x.age"),
+        f.root.join(".sshare/descriptions/y.age"),
+    )
+    .unwrap();
+
+    let out = sshare(&f.root, &f.cfg)
+        .args(["rekey", "--identity", aid])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "rekey accepted a moved blob");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("written for 'secret:x'"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("TOPSECRET"), "stderr leaked: {stderr}");
+
+    let listed = sshare(&f.root, &f.cfg)
+        .args([
+            "ls",
+            "--descriptions",
+            "--identity",
+            mallory.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&listed.stdout).contains("TOPSECRET"),
+        "mallory read the restricted secret"
+    );
+}
+
+#[test]
+fn a_replaced_secret_blob_cannot_widen_its_description() {
+    // A committer replaces a restricted secret with a crafted all-members blob (vault id and
+    // keys are public). Its own value is attacker-known, but the honest description must
+    // stay with its original recipients through rekey.
+    let f = Fixture::setup();
+    let alice = f.key.clone();
+    let aid = alice.to_str().unwrap();
+    let mallory = f.add_member("mallory", MALLORY_PUB, MALLORY_KEY);
+    assert!(
+        add_secret_with(
+            &f.root,
+            &f.cfg,
+            "z",
+            b"v",
+            &["--to", "alice", "--description", "PRIVATE-NOTE"]
+        )
+        .status
+        .success()
+    );
+    let vault_id = std::fs::read_to_string(f.root.join(".sshare/id"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let payload = format!("sshare/2\n{vault_id}\nsecret:z\nall\nplanted");
+    std::fs::write(
+        f.root.join("secrets/z.age"),
+        age_blob(payload.as_bytes(), ALICE_PUB),
+    )
+    .unwrap();
+
+    run_ok(&f.root, &f.cfg, &["rekey", "--identity", aid]);
+    let listed = sshare(&f.root, &f.cfg)
+        .args([
+            "ls",
+            "--descriptions",
+            "--identity",
+            mallory.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&listed.stdout).contains("PRIVATE-NOTE"),
+        "the description was widened to mallory"
+    );
+    let own = run_ok(
+        &f.root,
+        &f.cfg,
+        &["ls", "--descriptions", "--identity", aid],
+    );
+    assert!(own.contains("PRIVATE-NOTE"), "ls: {own}");
+}
+
+#[test]
+fn updating_without_to_announces_the_inherited_recipients() {
+    let f = Fixture::setup();
+    let aid = f.key.to_str().unwrap().to_owned();
+    f.add_member("mallory", MALLORY_PUB, MALLORY_KEY);
+    assert!(add_secret(&f.root, &f.cfg, "k", b"one").status.success());
+    let out = add_secret_with(&f.root, &f.cfg, "k", b"two", &["--identity", &aid]);
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("keeping its current recipients: all 2 member(s): alice, mallory"),
+        "stderr: {stderr}"
+    );
+}

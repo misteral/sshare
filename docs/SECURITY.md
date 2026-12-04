@@ -11,7 +11,7 @@
 | Accidental plaintext commits (secrets are always encrypted before write) | Someone who already read/cached a secret before being revoked |
 | Teammates without a recipient key reading a secret | A forged authority key accepted on a *first* TOFU pin (verify fingerprints out-of-band) |
 | A malicious committer silently adding their own key as a recipient (signed members list + TOFU — see below) | |
-| A malicious committer widening a secret's per-secret recipient list by editing a file (the policy is inside the ciphertext and names resolve against the signed member set — see below) | |
+| A malicious committer widening a secret's per-secret recipient list by editing, copying, or moving a blob (the policy and the blob's slot are inside the ciphertext and names resolve against the signed member set — see below) | A committer **replacing or rolling back** a blob: an update *without* `--to` inherits the policy from whatever blob is on disk — rotate restricted secrets with an explicit `--to` (see below) |
 | A committer planting ciphertext from *another* vault so `rekey` re-encrypts it to them (vault-bound payloads — see below) | A blob written before 0.7 has no binding: `rekey` lists such blobs and needs `--migrate-legacy` — the operator must check the names |
 | A committed symlink redirecting where a secret is written or what `rekey` reads | |
 | Accidental over-sharing when updating a secret (updates preserve the stored per-secret policy; `--to` is explicit) | A vault member can replace a secret's *value* (and thus its policy) with a value they choose — access control protects reading, not write integrity |
@@ -66,7 +66,7 @@ blobs were bare `age` files, a committer in vault B could plant ciphertext from 
 any blob encrypted to a key that is a member of both — and B's next `rekey` would hand them
 A's plaintext. So every payload sshare writes starts with its vault id *inside* the
 ciphertext (age has no associated data; inside is the only place it cannot be rewritten
-without the plaintext) — `sshare/2\n<vault-id>\n<policy>\n` in the current format,
+without the plaintext) — `sshare/2\n<vault-id>\n<slot>\n<policy>\n` in the current format,
 `sshare/1\n<vault-id>\n` in 0.7:
 
 - `get`, `ls --descriptions`, `ls --recipients`, and `rekey` **refuse** a blob bound to a
@@ -86,8 +86,22 @@ A secret can be shared with all members (`all`, the default) or an explicit list
 names (`to <names>`). The policy is stored **inside the encrypted payload**, next to the
 vault id, so:
 
-- **A repo committer cannot widen it.** Editing a `.age` file breaks decryption; there is no
-  writable sidecar to change.
+- **A repo committer cannot widen an existing blob.** Editing a `.age` file breaks
+  decryption, and there is no writable sidecar to change. Every blob also names its **slot**
+  (`secret:<name>` / `desc:<name>`) inside the ciphertext, and every decrypt checks it — so a
+  restricted secret copied into another name or into an all-members secret's description
+  slot is refused instead of being re-encrypted to that slot's recipients.
+- **A description never inherits a wider list from another blob.** `rekey`/`grant`/`revoke`
+  re-encrypt a description to *its own* stored policy (with the requested change applied),
+  narrowed by its secret's — a replaced secret blob cannot widen who reads the note.
+- **Known limit — replacement and rollback.** Anyone with repo write access can plant a
+  *fresh* blob (the vault id and members' public keys are public) or restore an older one
+  from git history, e.g. the pre-`revoke` version. That gains them nothing about the
+  existing value, but an update **without `--to`** inherits the policy of whatever blob is on
+  disk, so the *next* value could go to a revoked member. `add` prints the inherited
+  recipients before reading the value, and `revoke` prints the explicit
+  `sshare add <name> --to …` to rotate with. Rotate restricted secrets with `--to`; a signed
+  secrets manifest (tech-debt tracker) is the planned real fix.
 - **A non-member cannot inject themselves.** Even though public keys are public (so anyone
   can encrypt a crafted blob to a member), `rekey`/`grant`/`revoke` resolve policy names
   through the verified member set. A name that is not a signed member is dropped; an empty
@@ -121,9 +135,9 @@ Lifecycle, format, and trade-offs: [design-docs/per-secret-recipients.md](design
   the repo. This is deliberate: a free-form note ("key for the PII export job") is exactly
   where sensitive context lands, so it gets the same confidentiality as the value (the git
   host only ever sees ciphertext). Consequences: reading a description requires a recipient
-  key (`ls --descriptions` decrypts), `rekey` re-encrypts each description to its secret's
-  resolved recipients so revocation applies to them too, and only a description's *existence
-  and length* leak.
+  key (`ls --descriptions` decrypts), `rekey` re-encrypts each description to its own policy
+  narrowed by its secret's resolved recipients so revocation applies to them too, and only a
+  description's *existence and length* leak.
 
 ## Tamper-evidence: signed members list (TOFU)
 
