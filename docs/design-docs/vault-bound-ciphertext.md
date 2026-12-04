@@ -109,6 +109,9 @@ The header grew a slot line and a policy section — `sshare/2\n<vault-id>\nsecr
 or `…\nto <n>\n<name>…\n` — so a secret's recipient set survives `rekey` without a writable
 sidecar, and a blob is bound to the file it was written for (`secret:<name>` or
 `desc:<name>`): the same "refuse what was not encrypted *here*" rule as the vault id, one
-level finer. The vault check runs first, then the slot check, then the policy is parsed. `sshare/1`
+level finer. The vault check runs first, then the slot check, then the policy is parsed.
+`sshare/1` blobs have no slot line and are accepted under any name (rejecting them would
+break upgrades); their content was written for all members, so relocating one falls under
+the documented replacement/rollback limit. `sshare/1`
 blobs remain bound with no policy and are treated as `all`. See
 [per-secret-recipients.md](per-secret-recipients.md).

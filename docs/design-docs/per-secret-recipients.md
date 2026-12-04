@@ -1,6 +1,6 @@
 # Per-Secret Recipients
 
-**Status:** Implemented — 2026-12-03 (ships in the next minor) · **Date:** 2026-12-03
+**Status:** Implemented — 2026-12-03, hardened 2026-12-05 after review (ships in 0.8.0) · **Date:** 2026-12-03
 
 ## Problem
 
@@ -46,7 +46,9 @@ authenticated by the ciphertext and cannot be widened by editing a file in the r
 The **slot line** (`secret:<name>` / `desc:<name>`) was added after review: without it, a
 committer could copy a restricted secret's blob into an all-members secret's description
 slot, and the next legitimate `rekey` would decrypt it and re-encrypt it to everyone. Every
-decrypt now checks the slot it expects, so a moved or copied blob is refused.
+decrypt now checks the slot it expects, so a moved or copied blob is refused. Slot binding covers blobs written by 0.8+; a 0.7 (`sshare/1`) blob — including one restored from git history — carries no slot and can still be relocated. Its content was written for all members of that time, so this falls under the replacement/rollback limit below; a `rekey` brings every blob onto the slot-bound format.
+A side effect: renaming a secret by hand (`git mv secrets/a.age secrets/b.age`) now makes
+`get b` refuse it with an explanatory error; re-add it under the new name instead.
 
 The two policies mean:
 

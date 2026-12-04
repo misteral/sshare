@@ -90,7 +90,8 @@ vault id, so:
   decryption, and there is no writable sidecar to change. Every blob also names its **slot**
   (`secret:<name>` / `desc:<name>`) inside the ciphertext, and every decrypt checks it — so a
   restricted secret copied into another name or into an all-members secret's description
-  slot is refused instead of being re-encrypted to that slot's recipients.
+  slot is refused instead of being re-encrypted to that slot's recipients. Slot binding covers blobs written by 0.8+; a 0.7 (`sshare/1`) blob — including one restored from git history — carries no slot and can still be relocated. Its content was written for all members of that time, so this falls under the replacement/rollback limit below;
+  a `rekey` brings every blob onto the slot-bound format.
 - **A description never inherits a wider list from another blob.** `rekey`/`grant`/`revoke`
   re-encrypt a description to *its own* stored policy (with the requested change applied),
   narrowed by its secret's — a replaced secret blob cannot widen who reads the note.

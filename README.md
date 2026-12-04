@@ -222,7 +222,7 @@ vaults** (`connect` / `vaults` / global `--vault`), a **signed, tamper-evident m
 review — **vault-bound ciphertext** plus verify-before-mutate membership and `member sign`
 (see [ADR-0001](docs/adr/0001-first-security-review.md)).
 
-Unreleased (next minor): **per-secret recipients** — `add --to`, `grant`/`revoke`, and
+0.8.0 adds **per-secret recipients** — `add --to`, `grant`/`revoke`, and
 `ls --recipients`; the policy is authenticated inside the ciphertext and `rekey` follows it.
 Planned next (see [`PRD.md`](./PRD.md) and
 [the tech-debt tracker](docs/exec-plans/tech-debt-tracker.md)): recipient **groups**,

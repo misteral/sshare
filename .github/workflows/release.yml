@@ -144,22 +144,24 @@ jobs:
 
             def caveats
               <<~EOS
-                sshare 0.7 changed the on-disk secret format: every encrypted blob is now
-                bound to its vault, and membership changes are verified before signing.
-                Upgrading a team vault from a pre-0.7 version:
+                sshare 0.8 adds per-secret recipients (add --to, grant, revoke,
+                ls --recipients) and a new on-disk blob header (sshare/2).
 
-                  1. Have every member upgrade to 0.7 first. An older client would print the
-                     new format header along with a secret's value.
-                  2. In each vault, review and migrate existing secrets:
+                  1. Have every member of a vault upgrade to 0.8 before anyone runs
+                     add/grant/revoke/rekey. An older client would print the new header
+                     along with a secret's value.
+                  2. Coming from before 0.7: in each vault, review and migrate secrets:
                        sshare git pull
                        sshare rekey
                      If it stops and lists "legacy" (unbound) blobs, check every name is one
                      you expect (remove an unexpected one with: sshare rm NAME), then:
                        sshare rekey --migrate-legacy
                        sshare git push
-                  3. A vault that has members but no signature yet needs: sshare member sign
+                     A vault that has members but no signature yet needs: sshare member sign
+                  3. Rotate a restricted secret with an explicit --to (revoke prints it).
 
-                Fresh install, or already on 0.7.x: nothing to do.
+                Fresh install: nothing to do. 0.7.x blobs keep working and are upgraded
+                by the next add/rekey.
                 Details: https://github.com/${GITHUB_REPOSITORY}/blob/main/CHANGELOG.md
               EOS
             end

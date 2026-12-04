@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-05
+
 ### Added
 
 - **Per-secret recipients.** `sshare add <name> --to <members>` stores a secret for a subset
@@ -39,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every decrypt checks it. A blob copied or moved to another name, or between a secret and a
   description, is refused — so a committer can't copy a restricted secret into an
   all-members secret's description slot and have the next `rekey` re-encrypt it to everyone.
+  This covers blobs written by 0.8+; 0.7 blobs carry no slot until the next `rekey`. A side
+  effect: renaming a secret by hand (`git mv secrets/a.age secrets/b.age`) now makes `get`
+  refuse it — re-add it under the new name instead.
 - **Descriptions never inherit a wider recipient list.** `rekey`/`grant`/`revoke` re-encrypt
   a description to its own policy (with the requested change), narrowed by its secret's.
 - **Rotate restricted secrets with `--to`.** A committer can still replace or roll back a
@@ -228,7 +233,8 @@ committer controls):
 - `sshare rekey` — re-encrypt every secret for the current member set.
 - Path-traversal-safe, nestable secret names (e.g. `prod/api-token`).
 
-[Unreleased]: https://github.com/misteral/sshare/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/misteral/sshare/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/misteral/sshare/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/misteral/sshare/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/misteral/sshare/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/misteral/sshare/compare/v0.4.0...v0.5.0
