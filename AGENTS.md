@@ -25,7 +25,7 @@ Rust edition 2024 (≥ 1.85). See [docs/TESTING.md](docs/TESTING.md).
 
 | File | Contents |
 |---|---|
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Module map (crypto/sign/registry/trust), layering, vault resolution, signed-members flow, on-disk layout |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Module map (crypto/sign/registry/trust), layering, vault resolution, signed-members flow, per-secret policy, on-disk layout |
 | [docs/SECURITY.md](docs/SECURITY.md) | Threat model, access-control-is-crypto, signed members (TOFU), boundary rules, revocation caveat |
 | [docs/adr/](docs/adr/) | Architecture Decision Records (numbered): first security review & security posture (ADR-0001) |
 | [docs/CODING_STANDARDS.md](docs/CODING_STANDARDS.md) | Edition, lints-as-gates, error handling, forbidden patterns |
@@ -49,13 +49,18 @@ area to work on. Based on the answer, read the relevant `docs/` file before acti
 - **Secrets never leak.** Plaintext exits only via `get`'s stdout — never in logs, errors,
   or `anyhow` context. ([docs/SECURITY.md](docs/SECURITY.md))
 - **Crypto libs stay isolated:** `age` types only in `crypto.rs` (sole exception: the
-  `Recipient` return type in `vault.rs`); `ssh-key` types only in `sign.rs`. Don't add a
-  second encryption or signing path. ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
+  `age::ssh::Recipient` type used for member resolution in `vault.rs`); `ssh-key` types only
+  in `sign.rs`. Don't add a second encryption or signing path.
+  ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
+- **Per-secret recipient policies live inside the ciphertext** (`sshare/2` header, written in
+  `crypto.rs`). Never move them to a plaintext/signed sidecar: a committer could widen it and
+  the next `rekey` would re-encrypt to them. Names resolve against the signed member set.
+  ([docs/design-docs/per-secret-recipients.md](docs/design-docs/per-secret-recipients.md))
 - **All user-supplied names go through `validate_name`/`validate_component`** before any
   path is built (path-traversal guard).
 - **Access control is the crypto** — express authorization as recipient membership +
   re-encryption, never a role/flag gate.
-- **The member list is signed (TOFU).** `add`/`rekey` verify it via
+- **The member list is signed (TOFU).** `add`/`rekey`/`grant`/`revoke` verify it via
   `verify_members_trusted` before encrypting; only the pinned maintainer may change
   membership. Don't bypass that gate. ([docs/SECURITY.md](docs/SECURITY.md))
 - **Lints are gates.** `clippy --pedantic -D warnings` must stay clean; keep `Cargo.lock`

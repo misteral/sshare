@@ -29,10 +29,13 @@ one-line justification comment.
 ## Forbidden / discouraged patterns
 
 - **No secret plaintext in logs or errors** (see [SECURITY.md](SECURITY.md)).
+- **No recipient policy outside the ciphertext.** The `sshare/2` header in `crypto.rs` is
+  the only source of truth; a plaintext/sidecar list would be tamperable and turn `rekey`
+  into an oracle. See [design-docs/per-secret-recipients.md](design-docs/per-secret-recipients.md).
 - **No filesystem path built from user input without `validate_name`/`validate_component`.**
 - **No `age` types outside `crypto.rs`** (the single allowed exception is the
-  `age::ssh::Recipient` return type in `vault.rs`), and **no `ssh-key` types outside
-  `sign.rs`**. Each crypto library stays isolated to one module. Likewise, **shelling out to
+  `age::ssh::Recipient` type used for member resolution in `vault.rs`), and **no `ssh-key`
+  types outside `sign.rs`**. Each crypto library stays isolated to one module. Likewise, **shelling out to
   `git` happens only in `git.rs`**. See [ARCHITECTURE.md](ARCHITECTURE.md). The isolation
   rule is about the **binary** (`src/`); the `tests/` integration crate is a separate crate
   that cannot reach `crypto.rs`'s internals, so it may use `age` directly to build fixtures

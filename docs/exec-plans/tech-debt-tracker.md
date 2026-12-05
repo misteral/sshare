@@ -6,7 +6,7 @@ Prioritized, known debt. Link an item to an execution plan in `active/` when wor
 |---|---|---|---|
 | Release bot pushes formula to `main` | High (before branch protection) | CI/release | When `main` is protected, allow the `github-actions` bot to push or switch the step to open a PR — otherwise releases break. See [../RELEASING.md](../RELEASING.md). |
 | Build-provenance attestation + signed tags | Medium | supply chain | `actions/attest-build-provenance` in `release.yml` + `git tag -s`; verifiable with `gh attestation verify`. |
-| Per-secret recipients / groups (`grant`/`revoke`) | Medium | feature | v0.1 encrypts every secret to all members. PRD §7/§10.1. |
+| Recipient groups | Medium | feature | Per-secret recipient lists ship in the next minor (`add --to`, `grant`/`revoke`). Named groups are the remaining part of PRD §10.1; per-secret lists cover the common case. |
 | Bump GitHub Actions off Node 20 | Low | CI/release | `actions/checkout`, `upload-artifact`, `download-artifact` log Node 20 deprecation; bump to v5 when stable. |
 | Pin actions by commit SHA | Low | supply chain | Currently pinned by major tag (`@v4`). SHA-pin for tamper resistance. |
 | `homebrew-core` submission | Low | distribution | Once notable; needs a from-source formula + PR. See [../RELEASING.md](../RELEASING.md). |
@@ -16,6 +16,10 @@ Prioritized, known debt. Link an item to an execution plan in `active/` when wor
 
 ## Resolved
 
+- **Per-secret recipients** — `add --to`, `grant`/`revoke`, and `ls --recipients`; the policy
+  lives inside the ciphertext and `rekey` resolves it against the signed member set
+  (2026-12-03). Groups remain open; see
+  [../design-docs/per-secret-recipients.md](../design-docs/per-secret-recipients.md).
 - **Membership changes verify before mutating** — `member add`/`rm` no longer re-sign an
   unverified on-disk set (an injected `.pub` could be laundered by the maintainer's next
   routine change); explicit `member sign` for legacy/recovery (2026-08-29, security review).

@@ -8,9 +8,14 @@
 - Destructive-sounding operations are guarded: `init` refuses to overwrite an existing
   vault, `member rm` errors on an unknown member, `get`/`read_secret` errors on a missing
   secret. Preserve these guards.
-- `rekey` decrypts each secret with the caller's key before re-encrypting; if the caller is
-  not a recipient of some secret it fails with a clear, secret-named error rather than
-  producing a corrupt blob.
+- `rekey` decrypts each secret with the caller's key and resolves its recipient policy
+  before writing anything; if the caller is not a recipient, a blob is bound elsewhere, or
+  an explicit list would be left with nobody, it fails with a clear, secret-named error
+  rather than producing a corrupt or unreadable blob.
+- `add` on an existing secret decrypts it to read the stored policy before writing; a
+  policy change also decrypts an existing description *before* the first write, so an
+  unreadable/legacy note cannot leave the secret updated but its description stale.
+  `grant`/`revoke` likewise encrypt both blobs before writing either.
 - **Secret writes are atomic.** `Vault::write_secret` writes to a same-directory temp file
   and renames it over the target, so a reader (or an interrupted `add`/`rekey`) never
   observes a half-written `.age` file.

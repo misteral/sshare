@@ -28,9 +28,12 @@ secrets/
   db-prod.age          # age-encrypted secret blobs
 ```
 
-- `sshare add` encrypts a secret to **every** member's SSH public key.
+- `sshare add` encrypts a secret to **every** member's SSH public key by default; `--to
+  alice,bob` shares it with just those members instead.
+- The recipient list travels **inside the ciphertext** (with the vault id), so it drives the
+  next `rekey` and cannot be widened by editing a file in the repo.
 - `sshare get` decrypts it with your SSH private key (`~/.ssh/id_ed25519` or `id_rsa`).
-- If your key is not a recipient, decryption fails — that *is* the access control.
+  If your key is not a recipient, decryption fails — that *is* the access control.
 - The **member list is signed** by a maintainer and verified before encrypting, so a
   committer can't silently add themselves as a recipient (see *Tamper-evidence* below).
 - **sshare auto-commits** each change when the vault is a git repo; publish with
@@ -76,12 +79,15 @@ sshare member add bob   --key ./bob_ed25519.pub
 sshare add db-prod
 #    …or pipe it (keeps it out of shell history), for scripts:
 printf 'super-secret-password' | sshare add db-prod
+#    …or share only with specific people:
+printf 'stripe-live' | sshare add stripe/key --to alice,bob
 
 # 4. read it back
 sshare get db-prod
 
-# 5. list what's there
+# 5. list what's there (with --recipients to see who can read each secret)
 sshare ls
+sshare ls --recipients
 sshare member ls
 
 # 6. after adding/removing a member, re-encrypt everything
@@ -110,11 +116,13 @@ export DB_PASSWORD="$(sshare get db-prod)"
 | `sshare member ls` | List members. |
 | `sshare member rm <name> [--identity <path>]` | Remove a member and re-sign (then run `rekey`). |
 | `sshare member sign [--yes] [--identity <path>]` | Review and explicitly sign the member list as-is (for a vault that predates signing or lost its signature). |
-| `sshare add <name> [--file <path>\|--value <v>] [--description <text>]` | Store/update a secret. Prompts (hidden) when interactive; otherwise reads stdin / `--file` / `--value`. `--description` stores an encrypted note (`--description ""` clears it). |
+| `sshare add <name> [--to <members>] [--file <path>\|--value <v>] [--description <text>]` | Store/update a secret. Prompts (hidden) when interactive; otherwise reads stdin / `--file` / `--value`. `--to` shares only with those members (default: all); on update, omitting it preserves the current recipients. `--description` stores an encrypted note (`--description ""` clears it). |
+| `sshare grant <name> --to <members> [--identity <path>]` | Give members access to one secret (re-encrypts it; the value is unchanged). |
+| `sshare revoke <name> --from <members> [--identity <path>]` | Remove members from one secret's recipients (re-encrypts it). An all-members secret becomes an explicit list. |
 | `sshare get <name> [--identity <path>]` | Decrypt a secret to stdout. |
-| `sshare ls [--descriptions] [--identity <path>]` | List stored secrets; with `--descriptions` also decrypt and show each note. |
+| `sshare ls [--descriptions] [--recipients] [--identity <path>]` | List stored secrets; with `--descriptions` also decrypt and show each note, with `--recipients` each secret's recipient list. |
 | `sshare rm <name>` | Remove a stored secret (and its description). |
-| `sshare rekey [--migrate-legacy] [--identity <path>]` | Re-encrypt all secrets (and descriptions) for the current members. `--migrate-legacy` also upgrades pre-0.7 blobs after you've checked the names it lists. |
+| `sshare rekey [--migrate-legacy] [--identity <path>]` | Re-encrypt every secret (and description) to its own recipient policy: all members, or an explicit list. `--migrate-legacy` also upgrades pre-0.7 blobs after you've checked the names it lists. |
 
 Any command that operates on a vault also accepts a global **`--vault <name>`** (or the
 `SSHARE_VAULT` env var) to target a connected vault from anywhere — otherwise sshare uses
@@ -159,9 +167,14 @@ every member's key fingerprint and asks you to confirm. See
 
 Secrets are also **bound to their vault**: every blob carries the vault id inside the
 encrypted payload, so ciphertext copied in from another vault is refused by `get` and
-`rekey` instead of being re-encrypted to this vault's members. Blobs written before 0.7 have
-no binding; `rekey` lists them and needs `--migrate-legacy` to upgrade them. See
-[docs/design-docs/vault-bound-ciphertext.md](docs/design-docs/vault-bound-ciphertext.md).
+`rekey` instead of being re-encrypted to this vault's members. The same header carries the
+secret's **recipient policy** (`all`, or an explicit list of member names), so `rekey`
+re-encrypts each secret to its own recipients and a repo committer cannot widen it. Names
+resolve against the signed member set; a removed member is dropped from explicit lists on
+the next `rekey`. Blobs written before 0.7 have no binding; `rekey` lists them and needs
+`--migrate-legacy` to upgrade them. See
+[docs/design-docs/vault-bound-ciphertext.md](docs/design-docs/vault-bound-ciphertext.md) and
+[docs/design-docs/per-secret-recipients.md](docs/design-docs/per-secret-recipients.md).
 
 ## Git integration
 
@@ -189,9 +202,11 @@ See [docs/design-docs/git-integration.md](docs/design-docs/git-integration.md).
 - **Private keys never leave your machine.** Passphrase-protected keys are supported
   (you'll be prompted).
 - **Visible to anyone with repo access:** secret *names* and the *set of member keys* —
-  but not secret *values* unless their key is a recipient.
-- **Revocation needs rotation.** Removing a member and running `rekey` stops *future*
-  access, but they may already have copies of secrets they could read. Rotate those.
+  but not secret *values* unless their key is a recipient. A per-secret recipient list is
+  inside the ciphertext, so non-recipients cannot read it either.
+- **Revocation needs rotation.** Removing a member and running `rekey` (or `revoke` on a
+  single secret) stops *future* access, but they may already have copies of secrets they
+  could read. Rotate those.
 - Prefer piping secrets via **stdin** over `--value`, which is visible in shell history
   and the process list.
 - **Security review.** sshare had its first internal, adversarial security review in 2026-08
@@ -205,11 +220,13 @@ Current: **v0.7.0** — core flow (init / members / add / get / ls / rekey), **c
 vaults** (`connect` / `vaults` / global `--vault`), a **signed, tamper-evident member list**
 (TOFU — `trust` / `trust accept`), **encrypted descriptions**, and — from the first security
 review — **vault-bound ciphertext** plus verify-before-mutate membership and `member sign`
-(see [ADR-0001](docs/adr/0001-first-security-review.md)). Every secret is still encrypted to
-**all** members. Planned next (see [`PRD.md`](./PRD.md) and
-[the tech-debt tracker](docs/exec-plans/tech-debt-tracker.md)): per-secret recipients and
-groups (`grant`/`revoke`), multi-maintainer signing, and supply-chain hardening (release
-provenance + signed tags).
+(see [ADR-0001](docs/adr/0001-first-security-review.md)).
+
+0.8.0 adds **per-secret recipients** — `add --to`, `grant`/`revoke`, and
+`ls --recipients`; the policy is authenticated inside the ciphertext and `rekey` follows it.
+Planned next (see [`PRD.md`](./PRD.md) and
+[the tech-debt tracker](docs/exec-plans/tech-debt-tracker.md)): recipient **groups**,
+multi-maintainer signing, and supply-chain hardening (release provenance + signed tags).
 
 ## Development
 

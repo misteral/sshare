@@ -85,13 +85,13 @@ sshare member add <name> --key <path|->   # register a member's SSH public key
 sshare member ls                 # list members
 sshare member rm <name>          # remove a member (then rekey)
 
-sshare add <name>                # create/update a secret (stdin, --value, or --file)
+sshare add <name> [--to <members>]        # create/update; default all, or a subset
 sshare get <name> [--clip]       # decrypt & print (or copy to clipboard)
-sshare ls                        # list secrets and who can read each
+sshare ls [--recipients]         # list secrets; optionally who can read each
 
 sshare grant <name> --to <member|group>   # give access, re-encrypt
 sshare revoke <name> --from <member>      # remove access, re-encrypt
-sshare rekey                     # re-encrypt all secrets to current recipients
+sshare rekey                     # re-encrypt each secret to its own recipients
 ```
 
 ## 8. Security model
@@ -100,8 +100,10 @@ sshare rekey                     # re-encrypt all secrets to current recipients
   hosted anywhere (GitHub, GitLab, a bare repo on a server) — a host compromise leaks
   only ciphertext.
 - **Private keys never leave the user's machine**; SSH-agent is supported.
-- **What's visible to anyone with repo access:** metadata — secret *names* and *which
-  members are recipients*. Secret *values* are not, unless you're a recipient.
+- **What's visible to anyone with repo access:** metadata — secret *names* and the vault's
+  *member public keys*. A per-secret recipient list is stored inside the ciphertext, so only
+  recipients can read it (the global member set is still visible). Secret *values* are not,
+  unless you're a recipient.
 - **Revocation caveat:** removing a member and re-keying re-encrypts secrets without
   them, but they may have already read/cached old values. Truly sensitive secrets
   should be **rotated** after revocation. We surface this clearly.
@@ -123,7 +125,9 @@ sshare rekey                     # re-encrypt all secrets to current recipients
 ## 10. Open questions
 
 1. **Recipient granularity:** per-secret recipients vs. groups vs. whole-vault.
-   *Proposed default:* groups, with per-secret overrides.
+   *Resolved for per-secret lists (0.8.0):* `add --to` + `grant`/`revoke`, with the policy
+   stored inside the ciphertext; omitted → all members. Named **groups** remain open.
+   See [docs/design-docs/per-secret-recipients.md](docs/design-docs/per-secret-recipients.md).
 2. **Tamper-resistance of the members list:** sign `.sshare/members` so a malicious
    committer can't silently add their own key as a recipient.
 3. **Bootstrapping / admin:** how the first member is established and who can add others.

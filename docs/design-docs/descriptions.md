@@ -13,8 +13,9 @@ ciphertext.**
 
 ## Decision: an encrypted sidecar blob
 
-A description is stored as **its own `age` blob, encrypted to the same members as the
-secret**, in a separate tree:
+A description is stored as **its own `age` blob, encrypted to the same recipients as the
+secret** (all members by default, or the secret's per-secret list since 0.8.0), in a
+separate tree:
 
 ```
 <root>/.sshare/descriptions/<name>.age   # optional; same recipients as secrets/<name>.age
@@ -83,5 +84,7 @@ additive and optional.
 ## Out of scope
 
 Structured metadata or tags, full-text search over descriptions, and per-field recipients
-(a description always shares the secret's recipient set). Per-secret recipients/groups
-remain a separate roadmap item (see [index.md](index.md) and the tech-debt tracker).
+(a description always shares the secret's recipient set). Since 0.8.0 that set may be
+per-secret (`add --to` / `grant` / `revoke`); descriptions follow it on every change and on
+`rekey`. Groups remain a separate roadmap item (see [index.md](index.md) and the tech-debt
+tracker).
